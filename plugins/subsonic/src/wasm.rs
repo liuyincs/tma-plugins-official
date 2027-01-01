@@ -1,9 +1,12 @@
 #![cfg(target_arch = "wasm32")]
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use tma_plugin_sdk::{
-    CAPABILITY_DTO_VERSION, CatalogReadRequest, CatalogReadResponse, IdentityReadRequest,
-    IdentityReadResponse, MediaStreamRequest, PluginError, PluginHttpRequest, PluginHttpResponse,
+    CAPABILITY_DTO_VERSION, CatalogItem, CatalogReadRequest, CatalogReadResponse,
+    IdentityReadRequest, IdentityReadResponse, MediaStreamRequest, PluginError, PluginHttpRequest,
+    PluginHttpResponse,
 };
 
 use crate::protocol::{endpoint_name, param, parse_range, protocol_error, validate_protocol};
@@ -101,13 +104,12 @@ fn user(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginError> {
 }
 
 fn folders(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginError> {
-    let response = read_catalog(CatalogReadRequest {
+    let items = read_catalog_all(CatalogReadRequest {
         version: CAPABILITY_DTO_VERSION,
         kind: Some("library".into()),
-        limit: 1000,
+        limit: CATALOG_PAGE_LIMIT,
         ..Default::default()
     })?;
-    let items = response.items;
     let json_body = json!({
         "musicFolders": { "musicFolder": items.iter().map(|item| json!({"id": item.id, "name": item.title})).collect::<Vec<_>>() }
     });
@@ -177,21 +179,21 @@ fn album(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginError> 
     let Some(item) = response.items.first() else {
         return Err(protocol_error(70, "专辑不存在"));
     };
-    let tracks = read_catalog(CatalogReadRequest {
+    let tracks = read_catalog_all(CatalogReadRequest {
         version: CAPABILITY_DTO_VERSION,
         kind: Some("song".into()),
         parent_id: Some(id.clone()),
-        limit: 1000,
+        limit: CATALOG_PAGE_LIMIT,
         ..Default::default()
     })?;
-    let json_body = json!({"album": {"id": item.id, "name": item.title, "artist": item.artist, "artistId": item.parent_id, "year": item.year, "songCount": tracks.items.len(), "song": tracks.items.iter().map(song_json).collect::<Vec<_>>()}});
+    let json_body = json!({"album": {"id": item.id, "name": item.title, "artist": item.artist, "artistId": item.parent_id, "year": item.year, "songCount": tracks.len(), "song": tracks.iter().map(song_json).collect::<Vec<_>>()}});
     let xml = format!(
         "<album id=\"{}\" name=\"{}\"{} songCount=\"{}\">{}</album>",
         esc(&item.id),
         esc(&item.title),
         attr_opt("artist", item.artist.as_deref()),
-        tracks.items.len(),
-        tracks.items.iter().map(song_xml).collect::<String>()
+        tracks.len(),
+        tracks.iter().map(song_xml).collect::<String>()
     );
     Ok(ok_response(&request, Some(json_body), &xml))
 }
@@ -209,27 +211,27 @@ fn artist_detail(request: PluginHttpRequest) -> Result<PluginHttpResponse, Plugi
     let Some(item) = response.items.first() else {
         return Err(protocol_error(70, "艺术家不存在"));
     };
-    let albums = read_catalog(CatalogReadRequest {
+    let albums = read_catalog_all(CatalogReadRequest {
         version: CAPABILITY_DTO_VERSION,
         kind: Some("album".into()),
         parent_id: Some(id.clone()),
-        limit: 500,
+        limit: ARTIST_ALBUMS_PAGE_LIMIT,
         ..Default::default()
     })?;
     let json_body = json!({
         "artist": {
             "id": item.id,
             "name": item.title,
-            "albumCount": albums.items.len(),
-            "album": albums.items.iter().map(album_json).collect::<Vec<_>>(),
+            "albumCount": albums.len(),
+            "album": albums.iter().map(album_json).collect::<Vec<_>>(),
         }
     });
     let xml = format!(
         "<artist id=\"{}\" name=\"{}\" albumCount=\"{}\">{}</artist>",
         esc(&item.id),
         esc(&item.title),
-        albums.items.len(),
-        albums.items.iter().map(album_xml).collect::<String>(),
+        albums.len(),
+        albums.iter().map(album_xml).collect::<String>(),
     );
     Ok(ok_response(&request, Some(json_body), &xml))
 }
@@ -325,6 +327,41 @@ fn cover_art(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginErr
         client_capabilities: None,
     })?;
     media_response(response)
+}
+
+/// 宿主 `tma_catalog_read` 的单页上限（`limit` 须在 1..=1000）：超过一页的
+/// 列表要按 `next_cursor` 续页，否则末尾条目会被静默截断。
+const CATALOG_PAGE_LIMIT: u32 = 1000;
+
+/// `getArtist` 名下专辑列表的每页条数（沿用既有页大小）。
+const ARTIST_ALBUMS_PAGE_LIMIT: u32 = 500;
+
+/// 按 `next_cursor` 读完整个列表，返回跨页累积的全部条目。
+///
+/// 游标对插件不透明，原样透传回宿主；`next_cursor` 缺失或为空串即没有
+/// 下一页。同一游标出现第二次（宿主回传重复/成环游标）立即停止，避免
+/// 请求打转；已经读到的条目照常返回，不因防循环丢页。
+fn read_catalog_all(request: CatalogReadRequest) -> Result<Vec<CatalogItem>, PluginError> {
+    let mut items = Vec::new();
+    let mut cursor = request.cursor.clone();
+    let mut seen_cursors = HashSet::new();
+    loop {
+        if let Some(current) = cursor.as_deref()
+            && !seen_cursors.insert(current.to_owned())
+        {
+            break;
+        }
+        let page = read_catalog(CatalogReadRequest {
+            cursor: cursor.clone(),
+            ..request.clone()
+        })?;
+        items.extend(page.items);
+        match page.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(items)
 }
 
 /// catalog 读取 = 宏生成的 `catalog` 宿主函数助手 + `ok=false` 折叠为协议错误。
