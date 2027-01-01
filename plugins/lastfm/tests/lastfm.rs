@@ -444,6 +444,96 @@ fn lastfm_authorize_invalid_credentials_reports_rejected() {
         resp.message
     );
 }
+
+// ---------------------------------------------------------------------------
+// Driver 验收：上报策略门禁 + 授权 phase 轮询（纯策略经 call_event /
+// call_action 驱动，出站走 StubProxy 记录）
+// ---------------------------------------------------------------------------
+
+/// 过短曲目（<30s）直接接受跳过：零外呼。
+#[test]
+fn lastfm_short_track_event_is_accepted_without_outbound() {
+    let proxy = StubProxy::new(vec![]);
+    let plugin = load(
+        r#"{"api_key":"k","shared_secret":"s","session_key":"sess-1"}"#,
+        proxy,
+    );
+    let mut t = track();
+    t.duration_seconds = Some(29);
+    let resp = plugin.call_event(scrobble(t)).unwrap();
+    assert!(resp.ok, "过短曲目应被接受跳过: {resp:?}");
+    assert!(plugin.http_requests().is_empty(), "过短曲目不应发出请求");
+}
+
+/// 未绑定 session_key（有 api_key+shared_secret）→ 拒绝「未绑定」，零外呼。
+#[test]
+fn lastfm_scrobble_without_session_key_is_rejected_without_outbound() {
+    let proxy = StubProxy::new(vec![]);
+    let plugin = load(r#"{"api_key":"k","shared_secret":"s"}"#, proxy);
+    let resp = plugin.call_event(scrobble(track())).unwrap();
+    assert!(!resp.ok);
+    let err = resp.error.expect("拒绝应带 PluginError");
+    assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+    assert!(!err.retryable);
+    assert!(err.message.contains("未绑定"), "{}", err.message);
+    assert!(plugin.http_requests().is_empty(), "未绑定不应外呼");
+}
+
+/// 有 session_key 但缺全局 shared_secret → 拒绝「未配置」，零外呼。
+#[test]
+fn lastfm_event_without_shared_secret_is_rejected_without_outbound() {
+    let proxy = StubProxy::new(vec![]);
+    let plugin = load(r#"{"api_key":"k","session_key":"sess-1"}"#, proxy);
+    let resp = plugin.call_event(now_playing(track())).unwrap();
+    assert!(!resp.ok);
+    let err = resp.error.expect("拒绝应带 PluginError");
+    assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+    assert!(err.message.contains("未配置"), "{}", err.message);
+    assert!(plugin.http_requests().is_empty(), "缺凭据不应外呼");
+}
+
+/// authorize complete 上游 error 14（token 尚未授权）→ 成功态但 pending，
+/// 宿主据此继续轮询 complete。
+#[test]
+fn lastfm_authorize_complete_pending_when_token_not_yet_authorized() {
+    let proxy = StubProxy::new(vec![RouteBuilder::json(
+        "ws.audioscrobbler.com/2.0/",
+        serde_json::json!({"error": 14, "message": "This token has not yet been authorized"}),
+    )]);
+    let plugin = load(r#"{"api_key":"k","shared_secret":"s"}"#, proxy);
+    let resp = plugin
+        .call_action(authorize(
+            Some(serde_json::json!({"phase": "complete", "token": "tok-1"})),
+            Some("zh"),
+        ))
+        .unwrap();
+    assert!(resp.ok, "error 14 是等待态而非失败: {}", resp.message);
+    assert!(resp.pending, "应保持 pending: {}", resp.message);
+    assert!(resp.message.contains("等待"), "{}", resp.message);
+    let reqs = plugin.http_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    let body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+    assert!(body.contains("method=auth.getSession"));
+    assert!(body.contains("token=tok-1"));
+}
+
+/// authorize complete 缺 token → 「授权未开始」，零外呼。
+#[test]
+fn lastfm_authorize_complete_without_token_fails_without_outbound() {
+    let proxy = StubProxy::new(vec![]);
+    let plugin = load(r#"{"api_key":"k","shared_secret":"s"}"#, proxy);
+    let resp = plugin
+        .call_action(authorize(
+            Some(serde_json::json!({"phase": "complete"})),
+            Some("zh"),
+        ))
+        .unwrap();
+    assert!(!resp.ok);
+    assert!(resp.message.contains("授权未开始"), "{}", resp.message);
+    assert!(plugin.http_requests().is_empty(), "缺 token 不应外呼");
+}
+
 /// bio summary 里实体编码的标签不能还原成 HTML：单层编码剥成空简介，
 /// 双重编码剥掉标签后只留文本，普通实体的输出保持原样（INT-16）。
 #[test]
