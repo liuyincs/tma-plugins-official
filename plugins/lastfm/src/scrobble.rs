@@ -153,22 +153,31 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 // ---------------------------------------------------------------------------
 
 /// Last.fm body 级 error（HTTP 200 + `{"error":N,"message":M}`）→ PluginError。
+/// 刮削（`lastfm_get`）、上报（`lastfm_post_signed` 之后）与授权共用此码表。
 ///
 /// 码表（官方 error code 语义 → 宿主重试语义）：
 /// - 4（认证失败）/ 6（参数非法）/ 9（会话失效）/ 10、26（key 无效或被封）：
 ///   凭据/配置类 → `InvalidArgument`（不可重试，重新授权或修配置才有解）；
 /// - 29（限流）→ `RateLimited`（可重试）；
 /// - 11（服务离线）/ 16（临时错误）→ `Network`（可重试，上游临时故障）；
-/// - 其余（2/3/5/7/8/13 等）→ `PermanentFailure`（不可重试）。
+/// - 其余（2/3/5/7/8/13 等）→ `PermanentFailure`（不可重试）；
+/// - `error` 键存在但非整数（畸形响应，如 `"10"` / `null`）→ 仍按
+///   `PermanentFailure` 处理（文案保留原始取值），不当作成功吞掉。
 ///
 /// 非 body 级错误（真 HTTP 状态码）走共享 `status_to_error`（429→限流、
 /// 5xx→network、其余 4xx→permanent），不在本函数职责内。
 pub(crate) fn body_error(body: &Value) -> Option<PluginError> {
-    let code = body.get("error").and_then(Value::as_i64)?;
+    let raw_code = body.get("error")?;
     let msg = body
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("Last.fm API error");
+    let Some(code) = raw_code.as_i64() else {
+        return Some(PluginError::new(
+            PluginErrorCode::PermanentFailure,
+            format!("Last.fm error {raw_code}: {msg}"),
+        ));
+    };
     let text = format!("Last.fm error {code}: {msg}");
     Some(match code {
         4 | 6 | 9 | 10 | 26 => PluginError::new(PluginErrorCode::InvalidArgument, text),
@@ -424,6 +433,18 @@ mod tests {
         // message 缺省也有兜底文案。
         let e = body_error(&serde_json::json!({ "error": 4 })).unwrap();
         assert!(e.message.contains("Last.fm API error"));
+        // error 键存在但非整数（畸形响应）仍是永久失败，不能当成功吞掉。
+        for raw in [
+            serde_json::json!("10"),
+            serde_json::json!(null),
+            serde_json::json!(1.5),
+        ] {
+            let e = body_error(&serde_json::json!({ "error": raw, "message": "bad" })).unwrap();
+            assert_eq!(e.code, PluginErrorCode::PermanentFailure, "error {raw}");
+            assert!(!e.retryable, "error {raw}");
+            assert!(e.message.starts_with("Last.fm error "));
+            assert!(e.message.ends_with(": bad"));
+        }
         assert!(is_invalid_session(&err_of(9)));
         assert!(!is_invalid_session(&err_of(4)));
     }
