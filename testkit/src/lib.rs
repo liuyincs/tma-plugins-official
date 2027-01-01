@@ -113,5 +113,5 @@ pub use crate::package::{
 };
 pub use crate::proxy::{RecordedRequest, Route, RouteBuilder, StubProxy};
 pub use crate::query::{
-    ABBEY_RELEASE_MBID, ABBEY_RG_MBID, BEATLES_MBID, artist_query, artist_query_with_known,
+    BEATLES_MBID, artist_query, artist_query_with_known,
 };

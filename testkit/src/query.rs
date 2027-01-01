@@ -33,5 +33,3 @@ pub fn artist_query_with_known(
 }
 
 pub const BEATLES_MBID: &str = "b10bbbfc-cf9e-42e0-be17-e2c3e1d260c2";
-pub const ABBEY_RG_MBID: &str = "b588555c-e1a7-45b1-8f91-2048a8393b58";
-pub const ABBEY_RELEASE_MBID: &str = "22222222-2222-2222-2222-222222222222";
