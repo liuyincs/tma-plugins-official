@@ -1,7 +1,7 @@
 //! lastfm 插件的上报与授权纯逻辑（0.3.0 起）：Last.fm web API 签名、
 //! track.scrobble / track.updateNowPlaying / auth.getToken / auth.getSession
-//! 的请求组装、body 级 error 码表映射与 <30s 跳过判据；上报事件策略与网页
-//! 授权 phase 策略也集中在本模块。
+//! 的请求组装、body 级 error 码表映射、上报响应 ignored 判定与 <30s 跳过判据；
+//! 上报事件策略与网页授权 phase 策略也集中在本模块。
 //!
 //! 本模块**双 target 编译**（宿主 `cargo test -p tma-builtin-lastfm` 跑单测；
 //! wasm 侧经 `crate::plugin` 引用），因此只允许「纯数据变换 + 注入传输闭包」：
@@ -191,6 +191,117 @@ pub(crate) fn body_error(body: &Value) -> Option<PluginError> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// 上报响应被忽略（ignored）映射
+// ---------------------------------------------------------------------------
+
+/// `ignoredMessage.code`（官方文档 track.scrobble / track.updateNowPlaying
+/// 的 attributes 表）：1 艺人被忽略、2 曲目被忽略、3 时间戳过旧、
+/// 4 时间戳过新、5 当日 scrobble 额度用尽。
+const IGNORED_TIMESTAMP_NEW: i64 = 4;
+const IGNORED_DAILY_LIMIT: i64 = 5;
+
+/// 官方原因码 → 原因文案（响应缺 `#text` 时的兜底；未知码给 None）。
+fn ignored_code_reason(code: i64) -> Option<&'static str> {
+    match code {
+        1 => Some("Artist was ignored"),
+        2 => Some("Track was ignored"),
+        3 => Some("Timestamp was too old"),
+        IGNORED_TIMESTAMP_NEW => Some("Timestamp was too new"),
+        IGNORED_DAILY_LIMIT => Some("Daily scrobble limit exceeded"),
+        _ => None,
+    }
+}
+
+/// Last.fm JSON 的数值字段既可能是整数也可能是数字串（如 `"ignored": "1"`）。
+fn loose_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// 节点上的 `ignoredMessage` → (原因码, 原因原文)：仅 `code != 0` 视为被忽略。
+fn ignored_message(node: &Value) -> Option<(i64, Option<String>)> {
+    let message = node.get("ignoredMessage")?;
+    let code = message.get("code").and_then(loose_i64).unwrap_or(0);
+    if code == 0 {
+        return None;
+    }
+    let text = message
+        .get("#text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((code, text))
+}
+
+/// `track.scrobble` 响应判忽略：`scrobbles.@attr.ignored >= 1` 或任一条
+/// `scrobble.ignoredMessage.code != 0`。返回 (原因码, 原因原文)；
+/// `ignored >= 1` 但缺原因码时给 `None`（仍算忽略，只是分不了类）。
+fn scrobble_ignored(scrobbles: &Value) -> Option<(Option<i64>, Option<String>)> {
+    let ignored_count = scrobbles
+        .get("@attr")
+        .and_then(|attr| attr.get("ignored"))
+        .and_then(loose_i64)
+        .unwrap_or(0);
+    let nodes: Vec<&Value> = match scrobbles.get("scrobble") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(node) if node.is_object() => vec![node],
+        _ => Vec::new(),
+    };
+    let message = nodes.iter().find_map(|node| ignored_message(node));
+    if ignored_count <= 0 {
+        return message.map(|(code, text)| (Some(code), text));
+    }
+    Some(match message {
+        Some((code, text)) => (Some(code), text),
+        None => (None, None),
+    })
+}
+
+/// 上报响应被 Last.fm 忽略时的错误（HTTP 200 且**无顶层 `error`**）。
+///
+/// `track.scrobble` / `track.updateNowPlaying` 遇到「艺人/曲目被忽略、时间戳
+/// 过旧/过新、当日额度用尽」仍回 HTTP 200，只在响应体里用 `ignoredMessage`
+/// （scrobble 另有 `scrobbles.@attr.ignored` 计数）表示未收录，没有顶层
+/// `error`。这类响应若当成功交回宿主，宿主会把播放记录标记已投递且不再重试，
+/// 造成静默丢失；这里返回错误并按 `ignoredMessage.code` 区分可重试性：
+///
+/// - 5（当日 scrobble 额度用尽）→ `RateLimited`（可重试：额度恢复后可补报）；
+/// - 4（时间戳过新，时钟偏差类）→ 可重试 `Network`（时间推进后可被接受）；
+/// - 1（艺人被忽略）/ 2（曲目被忽略）/ 3（时间戳过旧）→ `PermanentFailure`
+///   （重试无意义，不会被收录）；
+/// - 未知原因码，或 `ignored >= 1` 但缺 `ignoredMessage` → `PermanentFailure`
+///   （仍返回失败，不吞成成功）。
+///
+/// 与刮削分类分离：`body_error` 的顶层 error 码表不变，本函数只在上报路径
+/// 调用，且调用方先查 [`body_error`]（顶层 error 优先保留）。
+pub(crate) fn ignored_error(body: &Value) -> Option<PluginError> {
+    let (kind, code, text) = if let Some(scrobbles) = body.get("scrobbles") {
+        let (code, text) = scrobble_ignored(scrobbles)?;
+        ("scrobble", code, text)
+    } else {
+        let nowplaying = body.get("nowplaying")?;
+        let (code, text) = ignored_message(nowplaying)?;
+        ("now playing", Some(code), text)
+    };
+    let reason = text
+        .or_else(|| code.and_then(ignored_code_reason).map(str::to_string))
+        .unwrap_or_else(|| "unknown reason".to_string());
+    let message = match code {
+        Some(code) => format!("Last.fm ignored {kind} (code {code}): {reason}"),
+        None => format!("Last.fm ignored {kind}: {reason}"),
+    };
+    Some(match code {
+        Some(IGNORED_DAILY_LIMIT) => PluginError::new(PluginErrorCode::RateLimited, message),
+        Some(IGNORED_TIMESTAMP_NEW) => PluginError::network(message, true),
+        _ => PluginError::new(PluginErrorCode::PermanentFailure, message),
+    })
+}
+
 /// Last.fm error 9（Invalid session key）：网页授权无法静默重换，需用户再点连接。
 pub(crate) fn is_invalid_session(err: &PluginError) -> bool {
     err.code == PluginErrorCode::InvalidArgument && err.message.contains("Last.fm error 9:")
@@ -219,8 +330,9 @@ impl ReportCredentials {
 
 /// `tma_event` 策略本体：无 session_key / 缺全局凭据 → 拒绝；<30s 曲目直接
 /// 接受跳过；scrobble → `track.scrobble`（`played_at` 作 timestamp），
-/// now_playing → `track.updateNowPlaying`（无时间戳）；上报遇 Last.fm error 9
-/// （会话失效）→ 拒绝并提示到「我的集成」重新连接。
+/// now_playing → `track.updateNowPlaying`（无时间戳）；响应先看顶层 body
+/// error（[`body_error`]），再看被忽略的响应（[`ignored_error`]）；Last.fm
+/// error 9（会话失效）→ 拒绝并提示到「我的集成」重新连接。
 ///
 /// 出站经注入的 `post`（form body → 响应 JSON）；调用方负责 transport 接线。
 pub(crate) fn handle_event(
@@ -260,7 +372,9 @@ pub(crate) fn handle_event(
         &credentials.shared_secret,
     );
     let outcome: Result<(), PluginError> = match post(&body) {
-        Ok(resp) => match body_error(&resp) {
+        // 顶层 error 优先保留（与刮削/授权同一码表），再看被忽略的响应——
+        // ignored 不能当成功交回宿主（否则不再重试，播放记录静默丢失）。
+        Ok(resp) => match body_error(&resp).or_else(|| ignored_error(&resp)) {
             Some(err) => Err(err),
             None => Ok(()),
         },
@@ -1087,5 +1201,216 @@ mod tests {
         let resp = handle_authorize(true, None, "key", "secret", &rejected);
         assert!(!resp.ok);
         assert_eq!(resp.message, "授权失败：请求被拒绝（HTTP 403）");
+    }
+
+    // ------------------------- ignored 映射 -------------------------
+
+    /// ignored=1 且无顶层 error：必须报错而不是成功；原因码按官方表区分可重试性
+    /// （1 艺人被忽略 / 2 曲目被忽略 / 3 时间戳过旧 / 4 时间戳过新 / 5 额度用尽）。
+    #[test]
+    fn ignored_scrobble_is_an_error_classified_by_reason() {
+        fn err_for(code: &str, text: &str) -> PluginError {
+            let body = serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "0", "ignored": "1" },
+                    "scrobble": {
+                        "artist": { "#text": "主艺人", "corrected": "0" },
+                        "track": { "#text": "曲名", "corrected": "0" },
+                        "timestamp": "1700000000",
+                        "ignoredMessage": { "code": code, "#text": text }
+                    }
+                }
+            });
+            ignored_error(&body).expect("ignored=1 必须返回错误")
+        }
+
+        // 1/2/3：重试无意义 → 不可重试的永久失败，保留原因原文。
+        for (code, text) in [
+            ("1", "Artist was ignored"),
+            ("2", "Track was ignored"),
+            ("3", "Timestamp was too old"),
+        ] {
+            let e = err_for(code, text);
+            assert_eq!(e.code, PluginErrorCode::PermanentFailure, "code {code}");
+            assert!(!e.retryable, "code {code} 不可重试");
+            assert_eq!(
+                e.message,
+                format!("Last.fm ignored scrobble (code {code}): {text}")
+            );
+        }
+        // 5 当日额度用尽 → RateLimited 可重试。
+        let e = err_for("5", "Daily scrobble limit exceeded");
+        assert_eq!(e.code, PluginErrorCode::RateLimited);
+        assert!(e.retryable);
+        assert!(e.message.contains("Daily scrobble limit exceeded"));
+        // 4 时间戳过新（时钟偏差）→ 可重试 Network。
+        let e = err_for("4", "Timestamp was too new");
+        assert_eq!(e.code, PluginErrorCode::Network);
+        assert!(e.retryable);
+        // 未知原因码：仍失败，但不可重试。
+        let e = err_for("99", "something new");
+        assert_eq!(e.code, PluginErrorCode::PermanentFailure);
+        assert!(!e.retryable);
+        assert_eq!(
+            e.message,
+            "Last.fm ignored scrobble (code 99): something new"
+        );
+    }
+
+    /// 计数字段/原因码既可能是官方 JSON 的数字串也可能是整数；`#text` 缺省时
+    /// 回退官方原因文案；`ignored=0` + code=0 的成功响应不误报。
+    #[test]
+    fn ignored_detection_handles_string_and_number_forms() {
+        for (ignored, code) in [
+            (serde_json::json!("1"), serde_json::json!("3")),
+            (serde_json::json!(1), serde_json::json!(3)),
+        ] {
+            let body = serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "0", "ignored": ignored },
+                    "scrobble": { "ignoredMessage": { "code": code } }
+                }
+            });
+            let e = ignored_error(&body).expect("应识别为被忽略");
+            assert_eq!(e.code, PluginErrorCode::PermanentFailure);
+            assert!(!e.retryable);
+            assert_eq!(
+                e.message,
+                "Last.fm ignored scrobble (code 3): Timestamp was too old"
+            );
+        }
+
+        // 正常成功响应（单条 scrobble 为对象，数组形态同判）→ None。
+        for scrobble in [
+            serde_json::json!({ "ignoredMessage": { "code": "0", "#text": "" } }),
+            serde_json::json!([{ "ignoredMessage": { "code": "0", "#text": "" } }]),
+        ] {
+            let body = serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "1", "ignored": "0" },
+                    "scrobble": scrobble
+                }
+            });
+            assert_eq!(ignored_error(&body), None);
+        }
+        // 批量数组里有一条被忽略也失败。
+        let body = serde_json::json!({
+            "scrobbles": {
+                "@attr": { "accepted": "1", "ignored": "1" },
+                "scrobble": [
+                    { "ignoredMessage": { "code": "0", "#text": "" } },
+                    { "ignoredMessage": { "code": "2", "#text": "Track was ignored" } }
+                ]
+            }
+        });
+        let e = ignored_error(&body).expect("数组里被忽略的条目也要报错");
+        assert_eq!(
+            e.message,
+            "Last.fm ignored scrobble (code 2): Track was ignored"
+        );
+    }
+
+    /// ignored>=1 但缺 ignoredMessage（或 code=0）：仍返回失败，原因归未知、不可重试
+    /// （计数优先：code=0 不能把 ignored=1 洗成成功）。
+    #[test]
+    fn ignored_without_reason_still_fails() {
+        for body in [
+            serde_json::json!({
+                "scrobbles": { "@attr": { "accepted": "0", "ignored": "1" } }
+            }),
+            serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "0", "ignored": "1" },
+                    "scrobble": { "ignoredMessage": { "code": "0", "#text": "" } }
+                }
+            }),
+        ] {
+            let e = ignored_error(&body).expect("ignored>=1 必须失败");
+            assert_eq!(e.code, PluginErrorCode::PermanentFailure, "body={body}");
+            assert!(!e.retryable, "body={body}");
+            assert_eq!(
+                e.message, "Last.fm ignored scrobble: unknown reason",
+                "body={body}"
+            );
+        }
+    }
+
+    /// now_playing 无 @attr 计数，只看 `nowplaying.ignoredMessage.code`；
+    /// code=0 的成功响应不误报。
+    #[test]
+    fn ignored_now_playing_is_an_error() {
+        let ignored = serde_json::json!({
+            "nowplaying": {
+                "artist": { "#text": "主艺人", "corrected": "0" },
+                "track": { "#text": "曲名", "corrected": "0" },
+                "ignoredMessage": { "code": "1", "#text": "Artist was ignored" }
+            }
+        });
+        let e = ignored_error(&ignored).expect("now playing 被忽略必须失败");
+        assert_eq!(e.code, PluginErrorCode::PermanentFailure);
+        assert!(!e.retryable);
+        assert_eq!(
+            e.message,
+            "Last.fm ignored now playing (code 1): Artist was ignored"
+        );
+
+        let ok = serde_json::json!({
+            "nowplaying": {
+                "artist": { "#text": "主艺人" },
+                "track": { "#text": "曲名" },
+                "ignoredMessage": { "code": "0", "#text": "" }
+            }
+        });
+        assert_eq!(ignored_error(&ok), None);
+    }
+
+    /// 非上报响应（空 body / 授权 / 顶层 error / 刮削）不含 ignored 结构 → None，
+    /// 顶层 error 仍归 `body_error` 管，互不干扰。
+    #[test]
+    fn non_report_responses_are_not_ignored() {
+        for body in [
+            Value::Null,
+            serde_json::json!({ "session": { "key": "sk", "name": "u" } }),
+            serde_json::json!({ "error": 9, "message": "Invalid session key" }),
+            serde_json::json!({ "nowplaying": Value::Null }),
+            serde_json::json!({ "scrobbles": {} }),
+        ] {
+            assert_eq!(ignored_error(&body), None, "body={body}");
+        }
+    }
+    /// 上报事件策略与 ignored 判定的衔接（INT-11）：HTTP 200 被忽略（ignored>=1
+    /// 且无顶层 error）不能当成功交回；顶层 error 仍优先于 ignored。
+    #[test]
+    fn event_maps_ignored_response_and_prefers_top_level_error() {
+        let ignored_body = |_: &str| -> Result<Value, PluginError> {
+            Ok(serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "0", "ignored": "1" },
+                    "scrobble": {
+                        "ignoredMessage": { "code": "5", "#text": "Daily scrobble limit exceeded" }
+                    }
+                }
+            }))
+        };
+        let resp = handle_event(&scrobble_event(Some(213)), &creds(), &ignored_body);
+        assert!(!resp.ok, "ignored 响应不能当成功交回");
+        let err = resp.error.expect("ignored 应带 PluginError");
+        assert_eq!(err.code, PluginErrorCode::RateLimited);
+        assert!(err.retryable);
+
+        // 顶层 error 9 与 ignored 同时出现 → 仍走 error 9 会话失效文案（body_error 优先）。
+        let both = |_: &str| -> Result<Value, PluginError> {
+            Ok(serde_json::json!({
+                "error": 9,
+                "message": "Invalid session key",
+                "scrobbles": { "@attr": { "accepted": "0", "ignored": "1" } }
+            }))
+        };
+        let resp = handle_event(&scrobble_event(Some(213)), &creds(), &both);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.expect("应带 PluginError").message,
+            "Last.fm 会话已失效，请到「我的集成」重新连接"
+        );
     }
 }

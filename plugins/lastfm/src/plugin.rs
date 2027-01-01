@@ -15,7 +15,8 @@
 //!   API key / Shared secret 由管理员配在全局配置。
 //! - **`tma_event` 处理器**：scrobble → `track.scrobble`（`played_at` 作 timestamp），
 //!   now_playing → `track.updateNowPlaying`（无时间戳）；<30s 曲目直接接受跳过；
-//!   会话失效（error 9）需用户到「我的集成」重新连接。
+//!   会话失效（error 9）需用户到「我的集成」重新连接；被 Last.fm 忽略
+//!   （ignored）的响应按原因返回可重试/永久失败，不再当成功吞掉。
 
 use std::collections::BTreeMap;
 
@@ -147,7 +148,7 @@ fn parse_body_json(method: &str, url: &str, raw: &[u8]) -> Result<Value, PluginE
 // ---------------------------------------------------------------------------
 
 /// `tma_event` 薄边界：读取配置，注入凭据与出站 transport；门禁、<30s 跳过、
-/// 码表与会话失效重连文案等策略都在 [`scrobble::handle_event`]。
+/// 码表、ignored 响应与会话失效重连文案等策略都在 [`scrobble::handle_event`]。
 fn handle_event(req: PluginEventRequest) -> Result<PluginEventResponse, PluginError> {
     let cfg = load_config::<LastFmConfig>(&read_config()?);
     let credentials =
