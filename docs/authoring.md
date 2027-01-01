@@ -79,10 +79,10 @@ tma_plugin_sdk::plugin! {
 | `id` | 是 | 全局唯一：`[A-Za-z0-9_]` 按点分段，≤200 字符，禁 `-`/空格/空段；`tma.builtin.` 前缀保留给官方内置播种，手动安装/第三方分发不可用 |
 | `name` | 是 | 显示名 |
 | `version` | 是 | 规范 SemVer；catalog 展示与升级判定都按它 |
-| `abi` | 是 | 兼容的宿主 ABI 闭区间 `{min, max}`（当前宿主 ABI 1.6）。部分字段有最低 ABI 门槛，见下 |
+| `abi` | 是 | 兼容的宿主 ABI 闭区间 `{min, max}`（当前宿主 ABI 1.7）。部分字段有最低 ABI 门槛，见下 |
 | `extension_points` | 是 | `scrape_provider` / `scrobble_reporter` / `playlist_import` / `http` |
 | `permissions` | 否 | 权限声明，缺省 = 无任何副作用能力（见下节） |
-| `scrape` | 条件 | 声明 `scrape_provider` 时必填：`provider`（落库来源 slug，与 `FetchedId.provider` 一致）、`capabilities`（`external_ids`/`bio`/`image`）、`requires_credentials`（`true` 时必须同时声明非空 `config_secrets`，宿主按 secrets 是否已配置决定注册）、`library_types`（缺省 `["music"]`；显式声明要求 `abi.min ≥ 1.5`） |
+| `scrape` | 条件 | 声明 `scrape_provider` 时必填：`provider`（落库来源 slug，与 `FetchedId.provider` 一致）、`capabilities`（`external_ids`/`bio`/`image`，以及 `search`——声明候选搜索能力，要求 `abi.min ≥ 1.7`）、`requires_credentials`（`true` 时必须同时声明非空 `config_secrets`，宿主按 secrets 是否已配置决定注册）、`library_types`（缺省 `["music"]`；显式声明要求 `abi.min ≥ 1.5`） |
 | `config_schema` / `config_secrets` | 否 | 管理面配置表单（受限 JSON Schema）；secrets 按点分路径声明，值加密落库且接口不回显 |
 | `user_config_schema` / `user_config_secrets` | 否 | 每用户配置（`abi.min ≥ 1.3`），结构同全局配置 |
 | `actions` | 否 | 插件动作 `[{id, label}]`（`abi.min ≥ 1.2`，配合 `tma_action` 导出）；label 字面量或 `$` 前缀 i18n 引用（约定键 `actions.<id>.label`） |
@@ -91,6 +91,22 @@ tma_plugin_sdk::plugin! {
 | `http` | 条件 | 声明 `http` 扩展点时必填（`abi.min ≥ 1.6`）：`routes: [{path, methods[]}]`，`path` 末尾 `/*` 捕获剩余路径，配 `tma_http` 导出 |
 | `i18n` | 否 | `{locale: {key: text}}`；保留键 `name`/`description` 覆盖顶层文案，`$` 引用须能被 `i18n.en` 解析 |
 | `description` / `author` / `homepage` | 否 | catalog 展示元数据 |
+
+### ABI 区间声明原则
+
+`abi` 是插件作者**已实测验证**的宿主 ABI 闭区间，不是「装上就永远兼容」的
+承诺：`min` 是仍然兼容的最老宿主 ABI，`max` 是已实测通过的最新宿主 ABI，
+两端都写明确的小版本号，不要只写下界、也不要人为放大 `max`。宿主升级
+ABI（例如 1.7 增加可选候选搜索）后，维护者按新宿主逐档实测旧包，确认既有
+导出、权限、配置与业务行为不变，再把 `max` 抬到新版本并发布补丁版本；`min`
+保持不变以保留旧宿主升级路径。宿主只对 `max` 之外再兜底一个小版本（上一
+minor）的旧包，落后更多的单点包（例如 `1.5..=1.5` 遇到宿主 1.7）会被拒载，
+所以每次宿主 ABI 抬档都要同步复核官方插件的 `max`。
+
+`abi.min` 同时决定清单能用哪些新字段：声明 `library_types` 至少 1.5、
+入站 `http` 与 capability 权限至少 1.6、`scrape.capabilities: ["search"]`
+至少 1.7。宿主按**闭区间**判定：宿主版本落在 `[min, max]` 内（含两端）
+即放行，区间倒置（`min > max`）是非法清单。
 
 ### permissions
 

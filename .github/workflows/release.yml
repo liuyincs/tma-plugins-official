@@ -3,8 +3,12 @@ name: Release plugin
 # 一个插件一个 tag：`<dir>-v<semver>`，<dir> 即 plugins/ 下的目录名。
 # 例：发布 plugins/template 的 0.1.0 → 推送 tag `template-v0.1.0`。
 # 流程：构建 wasm → cargo install tma-plugin-dev（固定 0.3.0）→ 用 secrets
-# 里的官方签名私钥 pack → gh release create 挂 .tmap/.sha256 →
-# update-catalog.py 回写 catalog.json 并提交回 main。
+# 里的官方签名私钥 pack → 校验包内清单与源码一致 → gh release create 挂
+# .tmap/.sha256 → update-catalog.py 回写 catalog.json 并提交回 main。
+#
+# 发布顺序：多个插件需逐个打 tag 并等待前一个 workflow（含 catalog.json 回写
+# main）完成后再打下一个，避免并发回写 main 相互覆盖/非快进失败；旧 tag 与
+# 旧资产一律保留，不覆盖同版本。
 
 on:
   push:
@@ -63,6 +67,12 @@ jobs:
         run: |
           cd "plugins/${{ steps.meta.outputs.dir }}/dist"
           sha256sum -c "${{ steps.meta.outputs.dir }}.tmap.sha256"
+
+      # 发布前（仍在 tag 工作树）核对最终签名包与源码自述清单逐字节一致：
+      # 这一步失败发生在创建 Release 之前，不会留下「Release 已建、catalog
+      # 未回写」的半成品；catalog 回写步骤只信包内 manifest。
+      - name: 校验签名包内清单与源码一致
+        run: python3 scripts/update-catalog.py "plugins/${{ steps.meta.outputs.dir }}" --check-manifest
 
       - name: 创建 Release 并上传产物
         env:
