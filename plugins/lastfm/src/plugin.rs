@@ -14,7 +14,8 @@
 //!   API key / Shared secret 由管理员配在全局配置。
 //! - **`tma_event` 处理器**：scrobble → `track.scrobble`（`played_at` 作 timestamp），
 //!   now_playing → `track.updateNowPlaying`（无时间戳）；<30s 曲目直接接受跳过；
-//!   会话失效（error 9）需用户到「我的集成」重新连接。
+//!   会话失效（error 9）需用户到「我的集成」重新连接；被 Last.fm 忽略
+//!   （ignored）的响应按原因返回可重试/永久失败，不再当成功吞掉。
 
 use std::collections::BTreeMap;
 
@@ -143,7 +144,9 @@ fn parse_body_json(method: &str, url: &str, raw: &[u8]) -> Result<Value, PluginE
 // ---------------------------------------------------------------------------
 
 /// `tma_event` 处理器：无 session_key → 拒绝；<30s 曲目直接接受；
-/// 上报遇 Last.fm error 9（会话失效）→ 拒绝，提示用户到「我的集成」重新连接。
+/// 上报遇 Last.fm error 9（会话失效）→ 拒绝，提示用户到「我的集成」重新连接；
+/// 响应被忽略（`scrobbles.@attr.ignored` / `ignoredMessage.code`）→ 拒绝，
+/// 按原因区分可重试性（见 [`scrobble::ignored_error`]）。
 fn handle_event(req: PluginEventRequest) -> Result<PluginEventResponse, PluginError> {
     let cfg = load_config::<LastFmConfig>(&read_config()?);
     let session_key = cfg.session_key.trim().to_string();
@@ -191,6 +194,9 @@ fn handle_event(req: PluginEventRequest) -> Result<PluginEventResponse, PluginEr
     }
 }
 
+/// 签名上报：非 2xx 由 `lastfm_post_signed` 走共享状态码分类；2xx 先看顶层
+/// body error（原样保留，码表见 [`scrobble::body_error`]），再看 ignored
+/// （[`scrobble::ignored_error`]）——被 Last.fm 忽略不能当成功交回宿主。
 fn submit_signed_track(
     method: &str,
     track: &tma_plugin_sdk::TrackEventFields,
@@ -208,7 +214,12 @@ fn submit_signed_track(
         shared_secret,
     );
     let resp = lastfm_post_signed(&body)?;
+    // 顶层 error 优先保留（与刮削/授权同一码表），再看被忽略的响应——
+    // ignored 不能当成功交回宿主（否则不再重试，播放记录静默丢失）。
     if let Some(err) = scrobble::body_error(&resp) {
+        return Err(err);
+    }
+    if let Some(err) = scrobble::ignored_error(&resp) {
         return Err(err);
     }
     Ok(())
