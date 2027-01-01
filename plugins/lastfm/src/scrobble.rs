@@ -1,10 +1,13 @@
-//! lastfm 插件的上报纯逻辑（0.3.0 起）：Last.fm web API 签名、
+//! lastfm 插件的上报与授权纯逻辑（0.3.0 起）：Last.fm web API 签名、
 //! track.scrobble / track.updateNowPlaying / auth.getToken / auth.getSession
-//! 的请求组装、body 级 error 码表映射与 <30s 跳过判据。
+//! 的请求组装、body 级 error 码表映射与 <30s 跳过判据；上报事件策略与网页
+//! 授权 phase 策略也集中在本模块。
 //!
 //! 本模块**双 target 编译**（宿主 `cargo test -p tma-builtin-lastfm` 跑单测；
-//! wasm 侧经 `crate::plugin` 引用），因此只允许纯数据变换：不声明 extism 宿主
-//! 函数、不触碰 transport / read_config（那些只在 wasm target 存在）。
+//! wasm 侧经 `crate::plugin` 引用），因此只允许「纯数据变换 + 注入传输闭包」：
+//! 不声明 extism 宿主函数、不触碰 transport / read_config（那些只在 wasm target
+//! 存在）；出站请求由调用方以 `&dyn Fn(&str) -> Result<Value, PluginError>`
+//! 注入。
 //!
 //! 签名算法（官方 auth 规则）：除 `format` 外全部请求参数按键名排序，按
 //! `k`+`v` 无分隔拼接，末尾拼 shared_secret，取 MD5 十六进制即 `api_sig`。
@@ -14,7 +17,8 @@ use std::collections::BTreeMap;
 use md5::{Digest, Md5};
 use serde_json::Value;
 use tma_plugin_sdk::{
-    PluginError, PluginErrorCode, TrackEventFields, percent_encode_query, should_skip_scrobble,
+    PluginActionResponse, PluginError, PluginErrorCode, PluginEventRequest, PluginEventResponse,
+    TrackEventFields, percent_encode_query, should_skip_scrobble,
 };
 
 /// 过短曲目不上报（与 `tma_plugin_sdk::MIN_SCROBBLE_SECONDS` 同源）。
@@ -192,9 +196,299 @@ pub(crate) fn is_invalid_session(err: &PluginError) -> bool {
     err.code == PluginErrorCode::InvalidArgument && err.message.contains("Last.fm error 9:")
 }
 
+// ---------------------------------------------------------------------------
+// 上报事件策略（scrobble / now_playing）
+// ---------------------------------------------------------------------------
+
+/// 上报所需凭据（构造时 trim；空 session_key 表示用户尚未连接 Last.fm）。
+pub(crate) struct ReportCredentials {
+    pub api_key: String,
+    pub shared_secret: String,
+    pub session_key: String,
+}
+
+impl ReportCredentials {
+    pub(crate) fn new(api_key: &str, shared_secret: &str, session_key: &str) -> Self {
+        Self {
+            api_key: api_key.trim().to_string(),
+            shared_secret: shared_secret.trim().to_string(),
+            session_key: session_key.trim().to_string(),
+        }
+    }
+}
+
+/// `tma_event` 策略本体：无 session_key / 缺全局凭据 → 拒绝；<30s 曲目直接
+/// 接受跳过；scrobble → `track.scrobble`（`played_at` 作 timestamp），
+/// now_playing → `track.updateNowPlaying`（无时间戳）；上报遇 Last.fm error 9
+/// （会话失效）→ 拒绝并提示到「我的集成」重新连接。
+///
+/// 出站经注入的 `post`（form body → 响应 JSON）；调用方负责 transport 接线。
+pub(crate) fn handle_event(
+    req: &PluginEventRequest,
+    credentials: &ReportCredentials,
+    post: &dyn Fn(&str) -> Result<Value, PluginError>,
+) -> PluginEventResponse {
+    if credentials.session_key.is_empty() {
+        return PluginEventResponse::rejected(PluginError::new(
+            PluginErrorCode::InvalidArgument,
+            "Last.fm 未绑定：请到「我的集成」连接 Last.fm 账户".into(),
+        ));
+    }
+    if credentials.api_key.is_empty() || credentials.shared_secret.is_empty() {
+        return PluginEventResponse::rejected(PluginError::new(
+            PluginErrorCode::InvalidArgument,
+            "Last.fm 未配置 api_key/shared_secret，无法上报".into(),
+        ));
+    }
+
+    let (method, track, timestamp) = match req {
+        PluginEventRequest::Scrobble(payload) => {
+            ("track.scrobble", &payload.track, Some(payload.played_at))
+        }
+        PluginEventRequest::NowPlaying(payload) => ("track.updateNowPlaying", &payload.track, None),
+    };
+    if should_skip(track.duration_seconds) {
+        return PluginEventResponse::accepted();
+    }
+
+    let body = build_scrobble_body(
+        method,
+        track,
+        timestamp,
+        &credentials.api_key,
+        &credentials.session_key,
+        &credentials.shared_secret,
+    );
+    let outcome: Result<(), PluginError> = match post(&body) {
+        Ok(resp) => match body_error(&resp) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        },
+        Err(err) => Err(err),
+    };
+    match outcome {
+        Ok(()) => PluginEventResponse::accepted(),
+        Err(err) if is_invalid_session(&err) => PluginEventResponse::rejected(PluginError::new(
+            PluginErrorCode::InvalidArgument,
+            "Last.fm 会话已失效，请到「我的集成」重新连接".into(),
+        )),
+        Err(err) => PluginEventResponse::rejected(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 网页授权 phase 策略（authorize 动作）
+// ---------------------------------------------------------------------------
+
+/// 授权动作 phase：payload.phase == "complete" → Complete；其余（含缺省/未知）→ Start。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthPhase {
+    Start,
+    Complete,
+}
+
+/// 从 `payload.phase` 解析授权阶段；缺省/未知一律按 `Start`（向后兼容）。
+pub(crate) fn auth_phase(payload: Option<&Value>) -> AuthPhase {
+    let phase = payload
+        .and_then(|value| value.get("phase"))
+        .and_then(Value::as_str)
+        .unwrap_or("start");
+    match phase {
+        "complete" => AuthPhase::Complete,
+        _ => AuthPhase::Start,
+    }
+}
+
+/// `authorize` 动作策略本体：校验全局 API key / Shared secret 后按 phase 分派
+/// 网页授权第一步（`auth.getToken`）或第二步（`auth.getSession`）。
+///
+/// 出站经注入的 `post`（form body → 响应 JSON）；调用方负责 transport 接线。
+pub(crate) fn handle_authorize(
+    zh: bool,
+    payload: Option<&Value>,
+    api_key: &str,
+    shared_secret: &str,
+    post: &dyn Fn(&str) -> Result<Value, PluginError>,
+) -> PluginActionResponse {
+    let api_key = api_key.trim();
+    let shared_secret = shared_secret.trim();
+    if api_key.is_empty() || shared_secret.is_empty() {
+        return PluginActionResponse::failure(if zh {
+            "管理员尚未配置 Last.fm 的 API key 与 Shared secret，无法连接".into()
+        } else {
+            "Last.fm API key and shared secret are not configured by an admin".into()
+        });
+    }
+    match auth_phase(payload) {
+        AuthPhase::Complete => complete_web_auth(zh, payload, api_key, shared_secret, post),
+        AuthPhase::Start => start_web_auth(zh, api_key, shared_secret, post),
+    }
+}
+
+fn start_web_auth(
+    zh: bool,
+    api_key: &str,
+    shared_secret: &str,
+    post: &dyn Fn(&str) -> Result<Value, PluginError>,
+) -> PluginActionResponse {
+    let body = build_get_token_body(api_key, shared_secret);
+    let resp = match post(&body) {
+        Ok(value) => value,
+        Err(e) => {
+            return PluginActionResponse::failure(authorize_transport_message(zh, &e));
+        }
+    };
+    if let Some(err) = body_error(&resp) {
+        return PluginActionResponse::failure(authorize_upstream_message(zh, &err));
+    }
+    let Some(token) = resp
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return PluginActionResponse::failure(if zh {
+            "授权失败：响应缺少 token".into()
+        } else {
+            "Authorization failed: response has no token".into()
+        });
+    };
+    PluginActionResponse::pending_authorization(
+        if zh {
+            "请在打开的 Last.fm 页面允许访问".into()
+        } else {
+            "Allow access in the Last.fm tab that just opened".into()
+        },
+        authorization_url(api_key, &token),
+        token,
+    )
+}
+
+fn complete_web_auth(
+    zh: bool,
+    payload: Option<&Value>,
+    api_key: &str,
+    shared_secret: &str,
+    post: &dyn Fn(&str) -> Result<Value, PluginError>,
+) -> PluginActionResponse {
+    let token = payload
+        .and_then(|value| value.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if token.is_empty() {
+        return PluginActionResponse::failure(if zh {
+            "授权未开始：请先点击连接".into()
+        } else {
+            "Authorization has not started; click Connect first".into()
+        });
+    }
+    let body = build_get_session_body(token, api_key, shared_secret);
+    let resp = match post(&body) {
+        Ok(value) => value,
+        Err(e) => {
+            return PluginActionResponse::failure(authorize_transport_message(zh, &e));
+        }
+    };
+    if is_token_not_authorized(&resp) {
+        return PluginActionResponse::pending_wait(if zh {
+            "等待 Last.fm 授权".into()
+        } else {
+            "Waiting for Last.fm authorization".into()
+        });
+    }
+    if let Some(err) = body_error(&resp) {
+        return PluginActionResponse::failure(authorize_upstream_message(zh, &err));
+    }
+    let Some(session_key) = resp
+        .get("session")
+        .and_then(|s| s.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return PluginActionResponse::failure(if zh {
+            "授权失败：响应缺少 session.key".into()
+        } else {
+            "Authorization failed: response has no session.key".into()
+        });
+    };
+    let account = resp
+        .get("session")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let details = account.map(|name| {
+        if zh {
+            format!("Last.fm 账户：{name}")
+        } else {
+            format!("Last.fm account: {name}")
+        }
+    });
+    let mut persist = BTreeMap::new();
+    persist.insert("session_key".to_string(), session_key);
+    PluginActionResponse {
+        ok: true,
+        message: if zh {
+            "已授权".into()
+        } else {
+            "Authorized".into()
+        },
+        details,
+        persist_secrets: Some(persist),
+        authorization_url: None,
+        resume_token: None,
+        pending: false,
+    }
+}
+
+/// 传输层错误（`post` 返回 Err）本地化文案：网络/限流 vs 请求被拒。
+fn authorize_transport_message(zh: bool, err: &PluginError) -> String {
+    let networkish = matches!(
+        err.code,
+        PluginErrorCode::Network | PluginErrorCode::RateLimited
+    );
+    if networkish {
+        if zh {
+            format!("授权失败：网络错误或服务暂不可用（{}）", err.message)
+        } else {
+            format!(
+                "Authorization failed: network error or service unavailable ({})",
+                err.message
+            )
+        }
+    } else if zh {
+        format!("授权失败：请求被拒绝（{}）", err.message)
+    } else {
+        format!("Authorization failed: request rejected ({})", err.message)
+    }
+}
+
+/// 上游 body 级 error 本地化文案：凭据无效（InvalidArgument）单独提示。
+fn authorize_upstream_message(zh: bool, err: &PluginError) -> String {
+    if matches!(err.code, PluginErrorCode::InvalidArgument) {
+        if zh {
+            format!("授权失败：API key 或 Shared secret 无效（{}）", err.message)
+        } else {
+            format!(
+                "Authorization failed: invalid API key or shared secret ({})",
+                err.message
+            )
+        }
+    } else if zh {
+        format!("授权失败：{}", err.message)
+    } else {
+        format!("Authorization failed: {}", err.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tma_plugin_sdk::{NowPlayingEventPayload, ScrobbleEventPayload};
 
     fn track() -> TrackEventFields {
         TrackEventFields {
@@ -447,5 +741,351 @@ mod tests {
         }
         assert!(is_invalid_session(&err_of(9)));
         assert!(!is_invalid_session(&err_of(4)));
+    }
+
+    // ------------------------- 上报事件策略 -------------------------
+
+    fn scrobble_event(duration_seconds: Option<u64>) -> PluginEventRequest {
+        let mut t = track();
+        t.duration_seconds = duration_seconds;
+        PluginEventRequest::Scrobble(ScrobbleEventPayload {
+            event_id: "evt-1".into(),
+            track: t,
+            played_at: 1_735_689_600,
+        })
+    }
+
+    fn now_playing_event(duration_seconds: Option<u64>) -> PluginEventRequest {
+        let mut t = track();
+        t.duration_seconds = duration_seconds;
+        PluginEventRequest::NowPlaying(NowPlayingEventPayload {
+            track: t,
+            position_ms: 42_000,
+            duration_ms: 213_500,
+        })
+    }
+
+    fn creds() -> ReportCredentials {
+        ReportCredentials::new("key", "secret", "sess")
+    }
+
+    /// 凭据构造时 trim：三字段前后空白不参与判空与签名。
+    #[test]
+    fn report_credentials_trim_fields() {
+        let c = ReportCredentials::new(" key ", " secret ", " sess ");
+        assert_eq!(c.api_key, "key");
+        assert_eq!(c.shared_secret, "secret");
+        assert_eq!(c.session_key, "sess");
+    }
+
+    /// 未绑定（session_key 空白）与缺 api_key / shared_secret：各自拒绝文案，
+    /// 且都在调用 post 之前返回（零出站）。
+    #[test]
+    fn event_gates_reject_before_any_post() {
+        let calls = std::cell::Cell::new(0u32);
+        let post = |_: &str| -> Result<Value, PluginError> {
+            calls.set(calls.get() + 1);
+            Ok(serde_json::json!({}))
+        };
+
+        let unbound = ReportCredentials::new("key", "secret", "   ");
+        let resp = handle_event(&scrobble_event(Some(213)), &unbound, &post);
+        assert!(!resp.ok);
+        let err = resp.error.expect("未绑定应带 PluginError");
+        assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+        assert!(!err.retryable);
+        assert_eq!(
+            err.message,
+            "Last.fm 未绑定：请到「我的集成」连接 Last.fm 账户"
+        );
+
+        let no_api_key = ReportCredentials::new("  ", "secret", "sess");
+        let resp = handle_event(&scrobble_event(Some(213)), &no_api_key, &post);
+        assert!(!resp.ok);
+        let err = resp.error.expect("缺 api_key 应带 PluginError");
+        assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message,
+            "Last.fm 未配置 api_key/shared_secret，无法上报"
+        );
+
+        let no_secret = ReportCredentials::new("key", "", "sess");
+        let resp = handle_event(&now_playing_event(Some(213)), &no_secret, &post);
+        assert!(!resp.ok);
+        let err = resp.error.expect("缺 shared_secret 应带 PluginError");
+        assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message,
+            "Last.fm 未配置 api_key/shared_secret，无法上报"
+        );
+
+        // 门禁先于跳过：未绑定 + <30s 仍是拒绝而非 accepted。
+        let resp = handle_event(&scrobble_event(Some(29)), &unbound, &post);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.expect("未绑定应带 PluginError").message,
+            "Last.fm 未绑定：请到「我的集成」连接 Last.fm 账户"
+        );
+
+        assert_eq!(calls.get(), 0, "门禁拒绝不应调用 post");
+    }
+
+    /// <30s 曲目（scrobble 与 now_playing 皆然）直接接受跳过，不调 post。
+    #[test]
+    fn short_track_event_is_accepted_without_post() {
+        let calls = std::cell::Cell::new(0u32);
+        let post = |_: &str| -> Result<Value, PluginError> {
+            calls.set(calls.get() + 1);
+            Ok(serde_json::json!({}))
+        };
+        for req in [scrobble_event(Some(29)), now_playing_event(Some(29))] {
+            let resp = handle_event(&req, &creds(), &post);
+            assert!(resp.ok, "短曲目应被接受: {resp:?}");
+        }
+        assert_eq!(calls.get(), 0, "<30s 不应调用 post");
+    }
+
+    /// 时长未知（None）与恰好 30s 都不跳过，并发出正确方法/时间戳的 form body。
+    #[test]
+    fn non_short_events_post_expected_method_and_timestamp() {
+        let bodies = std::cell::RefCell::new(Vec::new());
+        let post = |body: &str| -> Result<Value, PluginError> {
+            bodies.borrow_mut().push(body.to_string());
+            Ok(serde_json::json!({}))
+        };
+
+        let resp = handle_event(&scrobble_event(None), &creds(), &post);
+        assert!(resp.ok);
+        let resp = handle_event(&now_playing_event(Some(30)), &creds(), &post);
+        assert!(resp.ok);
+
+        let bodies = bodies.into_inner();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("method=track.scrobble"));
+        assert!(bodies[0].contains("timestamp=1735689600"));
+        assert!(bodies[1].contains("method=track.updateNowPlaying"));
+        assert!(!bodies[1].contains("timestamp="));
+    }
+
+    /// 上报错误映射：body error 9 与传输 error 9 都换成「重新连接」文案
+    /// （InvalidArgument、不可重试）；29→RateLimited 可重试；11/16→Network
+    /// 可重试；无 error 键 → 接受。
+    #[test]
+    fn event_error_mapping_and_retry_semantics() {
+        fn assert_invalid_session(resp: PluginEventResponse) {
+            assert!(!resp.ok);
+            let err = resp.error.expect("error 9 应带 PluginError");
+            assert_eq!(err.code, PluginErrorCode::InvalidArgument);
+            assert!(!err.retryable);
+            assert_eq!(err.message, "Last.fm 会话已失效，请到「我的集成」重新连接");
+        }
+
+        let from_body = |_: &str| -> Result<Value, PluginError> {
+            Ok(serde_json::json!({"error": 9, "message": "Invalid session key"}))
+        };
+        assert_invalid_session(handle_event(
+            &scrobble_event(Some(213)),
+            &creds(),
+            &from_body,
+        ));
+
+        let from_transport = |_: &str| -> Result<Value, PluginError> {
+            Err(PluginError::new(
+                PluginErrorCode::InvalidArgument,
+                "Last.fm error 9: Invalid session key".into(),
+            ))
+        };
+        assert_invalid_session(handle_event(
+            &now_playing_event(Some(213)),
+            &creds(),
+            &from_transport,
+        ));
+
+        for (code, expected, retryable) in [
+            (29, PluginErrorCode::RateLimited, true),
+            (11, PluginErrorCode::Network, true),
+            (16, PluginErrorCode::Network, true),
+        ] {
+            let post = |_: &str| -> Result<Value, PluginError> {
+                Ok(serde_json::json!({"error": code, "message": "boom"}))
+            };
+            let resp = handle_event(&scrobble_event(Some(213)), &creds(), &post);
+            assert!(!resp.ok, "error {code} 应拒绝");
+            let err = resp.error.expect("应带 PluginError");
+            assert_eq!(err.code, expected, "error {code}");
+            assert_eq!(err.retryable, retryable, "error {code}");
+            assert!(err.message.contains(&format!("Last.fm error {code}")));
+        }
+
+        let ok = |_: &str| -> Result<Value, PluginError> { Ok(serde_json::json!({})) };
+        let resp = handle_event(&now_playing_event(Some(213)), &creds(), &ok);
+        assert!(resp.ok);
+    }
+
+    // ------------------------- 授权 phase 策略 -------------------------
+
+    /// phase 解析：仅 "complete" 走 Complete；缺省/空对象/未知一律 Start。
+    #[test]
+    fn auth_phase_parsing() {
+        assert_eq!(auth_phase(None), AuthPhase::Start);
+        assert_eq!(auth_phase(Some(&serde_json::json!({}))), AuthPhase::Start);
+        assert_eq!(
+            auth_phase(Some(&serde_json::json!({"phase": "start"}))),
+            AuthPhase::Start
+        );
+        assert_eq!(
+            auth_phase(Some(&serde_json::json!({"phase": "weird"}))),
+            AuthPhase::Start
+        );
+        assert_eq!(
+            auth_phase(Some(&serde_json::json!({"phase": "complete"}))),
+            AuthPhase::Complete
+        );
+    }
+
+    /// 未配置 API key / Shared secret：zh 与 en 各自文案，零出站。
+    #[test]
+    fn authorize_requires_configured_credentials() {
+        let calls = std::cell::Cell::new(0u32);
+        let post = |_: &str| -> Result<Value, PluginError> {
+            calls.set(calls.get() + 1);
+            Ok(serde_json::json!({}))
+        };
+        for (api_key, secret) in [("  ", "secret"), ("key", "")] {
+            let zh = handle_authorize(true, None, api_key, secret, &post);
+            assert!(!zh.ok);
+            assert_eq!(
+                zh.message,
+                "管理员尚未配置 Last.fm 的 API key 与 Shared secret，无法连接"
+            );
+            let en = handle_authorize(false, None, api_key, secret, &post);
+            assert!(!en.ok);
+            assert_eq!(
+                en.message,
+                "Last.fm API key and shared secret are not configured by an admin"
+            );
+        }
+        assert_eq!(calls.get(), 0, "缺配置不应调用 post");
+    }
+
+    /// Start：auth.getToken 成功 → pending_authorization（url + resume_token）；
+    /// 响应缺 token → 失败文案含 token。
+    #[test]
+    fn authorize_start_token_flow() {
+        let seen = std::cell::RefCell::new(String::new());
+        let post = |body: &str| -> Result<Value, PluginError> {
+            *seen.borrow_mut() = body.to_string();
+            Ok(serde_json::json!({"token": "tok-1"}))
+        };
+        let resp = handle_authorize(true, None, "key", "secret", &post);
+        assert!(resp.ok);
+        assert!(resp.pending);
+        assert_eq!(resp.message, "请在打开的 Last.fm 页面允许访问");
+        assert_eq!(
+            resp.authorization_url.as_deref(),
+            Some("https://www.last.fm/api/auth/?api_key=key&token=tok-1")
+        );
+        assert_eq!(resp.resume_token.as_deref(), Some("tok-1"));
+        assert!(resp.details.is_none());
+        assert!(resp.persist_secrets.is_none());
+        assert!(seen.borrow().contains("method=auth.getToken"));
+
+        let no_token = |_: &str| -> Result<Value, PluginError> { Ok(serde_json::json!({})) };
+        let resp = handle_authorize(true, None, "key", "secret", &no_token);
+        assert!(!resp.ok);
+        assert_eq!(resp.message, "授权失败：响应缺少 token");
+    }
+
+    /// Complete：缺 token → 授权未开始（零出站）；error 14 → 等待授权；
+    /// error 4 → 凭据无效；成功 → persist session_key 与账户详情（zh/en）。
+    #[test]
+    fn authorize_complete_flow() {
+        let calls = std::cell::Cell::new(0u32);
+        let never = |_: &str| -> Result<Value, PluginError> {
+            calls.set(calls.get() + 1);
+            Ok(serde_json::json!({}))
+        };
+        let complete = serde_json::json!({"phase": "complete", "token": "tok-1"});
+
+        let no_token = serde_json::json!({"phase": "complete"});
+        let resp = handle_authorize(true, Some(&no_token), "key", "secret", &never);
+        assert!(!resp.ok);
+        assert_eq!(resp.message, "授权未开始：请先点击连接");
+        let resp = handle_authorize(false, Some(&no_token), "key", "secret", &never);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.message,
+            "Authorization has not started; click Connect first"
+        );
+        assert_eq!(calls.get(), 0, "缺 token 不应调用 post");
+
+        let not_yet = |_: &str| -> Result<Value, PluginError> {
+            Ok(
+                serde_json::json!({"error": 14, "message": "This token has not yet been authorized"}),
+            )
+        };
+        let resp = handle_authorize(true, Some(&complete), "key", "secret", &not_yet);
+        assert!(resp.ok);
+        assert!(resp.pending);
+        assert_eq!(resp.message, "等待 Last.fm 授权");
+        assert!(resp.authorization_url.is_none());
+        assert!(resp.resume_token.is_none());
+
+        let invalid = |_: &str| -> Result<Value, PluginError> {
+            Ok(serde_json::json!({"error": 4, "message": "Invalid authentication credentials"}))
+        };
+        let resp = handle_authorize(true, Some(&complete), "key", "secret", &invalid);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.message,
+            "授权失败：API key 或 Shared secret 无效（Last.fm error 4: Invalid authentication credentials）"
+        );
+
+        let seen = std::cell::RefCell::new(String::new());
+        let success = |body: &str| -> Result<Value, PluginError> {
+            *seen.borrow_mut() = body.to_string();
+            Ok(serde_json::json!({"session": {"name": "alice", "key": "sess-xyz"}}))
+        };
+        let resp = handle_authorize(true, Some(&complete), "key", "secret", &success);
+        assert!(resp.ok);
+        assert_eq!(resp.message, "已授权");
+        assert_eq!(resp.details.as_deref(), Some("Last.fm 账户：alice"));
+        assert_eq!(
+            resp.persist_secrets
+                .as_ref()
+                .and_then(|m| m.get("session_key"))
+                .map(String::as_str),
+            Some("sess-xyz")
+        );
+        assert!(resp.authorization_url.is_none());
+        assert!(resp.resume_token.is_none());
+        assert!(!resp.pending);
+        assert!(seen.borrow().contains("method=auth.getSession"));
+        assert!(seen.borrow().contains("token=tok-1"));
+
+        let en = handle_authorize(false, Some(&complete), "key", "secret", &success);
+        assert_eq!(en.message, "Authorized");
+        assert_eq!(en.details.as_deref(), Some("Last.fm account: alice"));
+    }
+
+    /// 传输层错误文案：Network → 网络文案；非网络 → 请求被拒绝文案（zh）。
+    #[test]
+    fn authorize_transport_failure_messages() {
+        let network_err = |_: &str| -> Result<Value, PluginError> {
+            Err(PluginError::network("timeout".into(), true))
+        };
+        let resp = handle_authorize(true, None, "key", "secret", &network_err);
+        assert!(!resp.ok);
+        assert_eq!(resp.message, "授权失败：网络错误或服务暂不可用（timeout）");
+
+        let rejected = |_: &str| -> Result<Value, PluginError> {
+            Err(PluginError::new(
+                PluginErrorCode::PermanentFailure,
+                "HTTP 403".into(),
+            ))
+        };
+        let resp = handle_authorize(true, None, "key", "secret", &rejected);
+        assert!(!resp.ok);
+        assert_eq!(resp.message, "授权失败：请求被拒绝（HTTP 403）");
     }
 }

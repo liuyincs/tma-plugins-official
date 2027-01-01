@@ -3,10 +3,11 @@
 //!
 //! 模块布局按 target 拆分：
 //!
-//! - [`scrobble`]：上报纯逻辑（api_sig 签名、track.scrobble / track.updateNowPlaying /
-//!   auth.getToken / auth.getSession 参数组装、body error 码表映射、<30s 跳过判据），**双 target 编译**——
+//! - [`scrobble`]：上报与授权纯逻辑（api_sig 签名、track.scrobble / track.updateNowPlaying /
+//!   auth.getToken / auth.getSession 参数组装、body error 码表映射、<30s 跳过判据，以及
+//!   上报事件策略与网页授权 phase 策略），**双 target 编译**——
 //!   宿主 `cargo test -p tma-builtin-lastfm` 直接跑其中的单测；
-//! - [`plugin`]：wasm 插件本体（glue FFI 样板 + 刮削实现 + 事件/动作业务），
+//! - [`plugin`]：wasm 插件本体（glue FFI 样板 + 刮削实现 + 事件/动作的 transport 接线与分发），
 //!   仅 wasm target 编译（extism-pdk 引用的宿主函数只在 wasm target 存在，
 //!   宿主编译必然链接失败；wasm 构建走 `scripts/build-builtin-plugins.sh`）。
 //!

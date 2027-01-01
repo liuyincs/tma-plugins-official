@@ -5,7 +5,8 @@
 //! api_key 走 query 参数，bio 空时回退英文重取。清单 slug 与落库 provider/source
 //! 字面量统一为 `lastfm`。
 //!
-//! 0.3.0 起新增两块业务（纯逻辑在 `crate::scrobble`，双 target 编译可单测）：
+//! 0.3.0 起新增两块业务（**策略都在 `crate::scrobble`**，双 target 编译可单测；
+//! 这两块业务在本文件只保留配置读取、transport 接线与动作分发）：
 //!
 //! - **`authorize` 动作**：网页授权。`start` 调 `auth.getToken`，回
 //!   `authorization_url` + `resume_token`；用户在 Last.fm 点允许后，前端把
@@ -105,6 +106,8 @@ fn lastfm_get(params: &[(&str, &str)]) -> Result<Value, PluginError> {
 /// POST 已签名 form body（scrobble / authorize 共用）：非 2xx 走共享状态码
 /// 分类（429→限流、5xx→network 可重试、其余 4xx→permanent），2xx 再看 body 级
 /// error（码表映射在 [`scrobble::body_error`]，刮削与上报共用同一码表）。
+/// 同时作为注入给 [`scrobble::handle_event`] / [`scrobble::handle_authorize`]
+/// 的传输闭包（双 target 纯逻辑不直接触碰 transport）。
 fn lastfm_post_signed(body: &str) -> Result<Value, PluginError> {
     let mut headers = BTreeMap::new();
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
@@ -142,76 +145,17 @@ fn parse_body_json(method: &str, url: &str, raw: &[u8]) -> Result<Value, PluginE
 // 事件：scrobble / now_playing 上报（0.3.0 起）
 // ---------------------------------------------------------------------------
 
-/// `tma_event` 处理器：无 session_key → 拒绝；<30s 曲目直接接受；
-/// 上报遇 Last.fm error 9（会话失效）→ 拒绝，提示用户到「我的集成」重新连接。
+/// `tma_event` 薄边界：读取配置，注入凭据与出站 transport；门禁、<30s 跳过、
+/// 码表与会话失效重连文案等策略都在 [`scrobble::handle_event`]。
 fn handle_event(req: PluginEventRequest) -> Result<PluginEventResponse, PluginError> {
     let cfg = load_config::<LastFmConfig>(&read_config()?);
-    let session_key = cfg.session_key.trim().to_string();
-    if session_key.is_empty() {
-        return Ok(PluginEventResponse::rejected(PluginError::new(
-            PluginErrorCode::InvalidArgument,
-            "Last.fm 未绑定：请到「我的集成」连接 Last.fm 账户".into(),
-        )));
-    }
-    let api_key = cfg.api_key.trim().to_string();
-    let shared_secret = cfg.shared_secret.trim().to_string();
-    if api_key.is_empty() || shared_secret.is_empty() {
-        return Ok(PluginEventResponse::rejected(PluginError::new(
-            PluginErrorCode::InvalidArgument,
-            "Last.fm 未配置 api_key/shared_secret，无法上报".into(),
-        )));
-    }
-
-    let (method, track, timestamp) = match req {
-        PluginEventRequest::Scrobble(payload) => {
-            ("track.scrobble", payload.track, Some(payload.played_at))
-        }
-        PluginEventRequest::NowPlaying(payload) => ("track.updateNowPlaying", payload.track, None),
-    };
-    if scrobble::should_skip(track.duration_seconds) {
-        return Ok(PluginEventResponse::accepted());
-    }
-
-    match submit_signed_track(
-        method,
-        &track,
-        timestamp,
-        &api_key,
-        &session_key,
-        &shared_secret,
-    ) {
-        Ok(()) => Ok(PluginEventResponse::accepted()),
-        Err(err) if scrobble::is_invalid_session(&err) => {
-            Ok(PluginEventResponse::rejected(PluginError::new(
-                PluginErrorCode::InvalidArgument,
-                "Last.fm 会话已失效，请到「我的集成」重新连接".into(),
-            )))
-        }
-        Err(err) => Ok(PluginEventResponse::rejected(err)),
-    }
-}
-
-fn submit_signed_track(
-    method: &str,
-    track: &tma_plugin_sdk::TrackEventFields,
-    timestamp: Option<i64>,
-    api_key: &str,
-    session_key: &str,
-    shared_secret: &str,
-) -> Result<(), PluginError> {
-    let body = scrobble::build_scrobble_body(
-        method,
-        track,
-        timestamp,
-        api_key,
-        session_key,
-        shared_secret,
-    );
-    let resp = lastfm_post_signed(&body)?;
-    if let Some(err) = scrobble::body_error(&resp) {
-        return Err(err);
-    }
-    Ok(())
+    let credentials =
+        scrobble::ReportCredentials::new(&cfg.api_key, &cfg.shared_secret, &cfg.session_key);
+    Ok(scrobble::handle_event(
+        &req,
+        &credentials,
+        &lastfm_post_signed,
+    ))
 }
 
 // ---------------------------------------------------------------------------
