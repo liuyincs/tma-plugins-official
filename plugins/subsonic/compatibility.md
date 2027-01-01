@@ -14,8 +14,11 @@
 Requests must declare Subsonic version `1.16.1`; unknown query parameters and
 unknown endpoints return the standard failed response. `getArtists` honors the
 standard `count` and `offset` paging parameters within the host catalog limit.
-`getCoverArt` accepts the optional `size` hint but does not resize: the host
-returns the original cover art bytes and Content-Type for `id`.
+`getAlbum`, `getArtist`, and `getMusicFolders` follow the host catalog's
+`next_cursor` across pages until exhausted, so their listings and counts cover
+the full result set. `getCoverArt` accepts the optional `size` hint but does
+not resize: the host returns the original cover art bytes and Content-Type for
+`id`.
 
 Implemented endpoints are `ping`, `getMusicFolders`, `getArtists`, `getAlbum`,
 `getSong`, `getCoverArt`, and `stream` (both `/rest/name` and the standard
