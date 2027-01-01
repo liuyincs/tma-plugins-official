@@ -384,8 +384,6 @@ dependencies = [
 name = "tma-plugin-template"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
  "tma-plugin-sdk",
 ]
 
