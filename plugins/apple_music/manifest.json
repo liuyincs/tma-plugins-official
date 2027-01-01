@@ -1,7 +1,7 @@
 {
   "id": "tma.official.apple_music",
   "name": "Apple Music",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "abi": {
     "min": {
       "major": 1,
@@ -9,7 +9,7 @@
     },
     "max": {
       "major": 1,
-      "minor": 5
+      "minor": 7
     }
   },
   "extension_points": [

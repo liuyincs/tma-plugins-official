@@ -372,6 +372,71 @@ fn get_music_folders_reads_library_kind() {
     assert_eq!(reqs[0].version, CAPABILITY_DTO_VERSION);
 }
 
+/// `getMusicFolders` 同因：library 超一页时按 next_cursor 续页，文件夹不丢。
+#[test]
+fn get_music_folders_paginates_library_with_next_cursor() {
+    let page_one: Vec<_> = (0..1000)
+        .map(|index| {
+            catalog_item(
+                &format!("lib-{index:04}"),
+                "library",
+                &format!("Library {index}"),
+            )
+        })
+        .collect();
+    let mut page_one_response = catalog_ok(page_one);
+    page_one_response.next_cursor = Some("library:2".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("library").and_cursor("library:2"),
+                catalog_ok(vec![catalog_item("lib-1000", "library", "Library 1000")]),
+            )
+            .with_catalog(CatalogMatch::kind("library"), page_one_response),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getMusicFolders.view",
+            &[("v", SUBSONIC_VERSION)],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(
+        body.contains("<musicFolder id=\"lib-0000\" name=\"Library 0\" />"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<musicFolder id=\"lib-1000\" name=\"Library 1000\" />"),
+        "续页文件夹补齐"
+    );
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 2, "library 分两页读取");
+    assert!(reqs[0].cursor.is_none(), "首页不带 cursor");
+    assert_eq!(reqs[0].limit, 1000);
+    assert_eq!(
+        reqs[1].cursor.as_deref(),
+        Some("library:2"),
+        "next_cursor 原样透传"
+    );
+    assert_eq!(reqs[1].limit, 1000);
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getMusicFolders.view",
+            &[("v", SUBSONIC_VERSION), ("f", "json")],
+        ))
+        .unwrap();
+    let envelope = body_json(&resp);
+    let folders = envelope["subsonic-response"]["musicFolders"]["musicFolder"]
+        .as_array()
+        .expect("musicFolder 应为数组");
+    assert_eq!(folders.len(), 1001);
+    assert_eq!(folders[0]["id"], "lib-0000");
+    assert_eq!(folders[1000]["id"], "lib-1000");
+}
+
 /// `getArtists` → catalog kind=artist + name→query / offset→cursor /
 /// count→limit 映射；XML 与 f=json 两种封套都验证内容。
 #[test]
@@ -498,6 +563,230 @@ fn get_album_chains_two_catalog_reads() {
     assert_eq!(album["songCount"].as_u64(), Some(2));
     assert_eq!(album["song"][0]["id"], "s-1");
     assert_eq!(album["song"][0]["contentType"], "audio/flac");
+}
+
+/// `getAlbum` 跨页：第一页 1000 首（宿主单页上限）带 next_cursor，第二页
+/// 补齐余下曲目；游标原样透传，songCount 按完整列表计（XML 与 f=json 都验）。
+#[test]
+fn get_album_paginates_songs_with_next_cursor() {
+    let mut album = catalog_item("al-big", "album", "Big Album");
+    album.artist = Some("Alpha".into());
+    let page_one: Vec<_> = (0..1000)
+        .map(|index| catalog_item(&format!("s-{index:04}"), "song", &format!("Track {index}")))
+        .collect();
+    let page_two = vec![
+        catalog_item("s-1000", "song", "Track 1000"),
+        catalog_item("s-1001", "song", "Track 1001"),
+    ];
+    let mut page_one_response = catalog_ok(page_one);
+    page_one_response.next_cursor = Some("song:al-big:1000".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("album").and_id("al-big"),
+                catalog_ok(vec![album]),
+            )
+            .with_catalog(
+                CatalogMatch::kind("song")
+                    .and_parent_id("al-big")
+                    .and_cursor("song:al-big:1000"),
+                catalog_ok(page_two),
+            )
+            .with_catalog(
+                CatalogMatch::kind("song").and_parent_id("al-big"),
+                page_one_response,
+            ),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-big")],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(body.contains("songCount=\"1002\""), "{body}");
+    assert!(body.contains("<song id=\"s-0000\""), "首页曲目保留");
+    assert!(body.contains("<song id=\"s-1001\""), "续页曲目补齐");
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 3, "album by id + 两页 songs");
+    assert_eq!(reqs[0].kind.as_deref(), Some("album"));
+    assert_eq!(reqs[1].kind.as_deref(), Some("song"));
+    assert!(reqs[1].cursor.is_none(), "首页不带 cursor");
+    assert_eq!(reqs[1].limit, 1000);
+    assert_eq!(reqs[2].kind.as_deref(), Some("song"));
+    assert_eq!(
+        reqs[2].cursor.as_deref(),
+        Some("song:al-big:1000"),
+        "next_cursor 原样透传"
+    );
+    assert_eq!(reqs[2].limit, 1000);
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-big"), ("f", "json")],
+        ))
+        .unwrap();
+    let envelope = body_json(&resp);
+    let album = &envelope["subsonic-response"]["album"];
+    assert_eq!(album["songCount"].as_u64(), Some(1002));
+    assert_eq!(
+        album["song"].as_array().map(Vec::len),
+        Some(1002),
+        "song 数组应收齐全两页曲目"
+    );
+    assert_eq!(album["song"][0]["id"], "s-0000");
+    assert_eq!(album["song"][1001]["id"], "s-1001");
+}
+
+/// 防循环：宿主回传与当前游标相同的 next_cursor 时立即停止，不无限续页；
+/// 已读到的条目照常返回并计入 songCount。
+#[test]
+fn catalog_pagination_stops_when_next_cursor_repeats() {
+    let mut page_one = catalog_ok(vec![catalog_item("s-1", "song", "One")]);
+    page_one.next_cursor = Some("stuck".into());
+    let mut page_two = catalog_ok(vec![catalog_item("s-2", "song", "Two")]);
+    page_two.next_cursor = Some("stuck".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("album").and_id("al-1"),
+                catalog_ok(vec![catalog_item("al-1", "album", "Album")]),
+            )
+            .with_catalog(
+                CatalogMatch::kind("song")
+                    .and_parent_id("al-1")
+                    .and_cursor("stuck"),
+                page_two,
+            )
+            .with_catalog(CatalogMatch::kind("song").and_parent_id("al-1"), page_one),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-1")],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(body.contains("songCount=\"2\""), "{body}");
+    assert!(body.contains("<song id=\"s-2\""), "重复游标前读到的页保留");
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 3, "album + 两页后遇到重复游标即停");
+    assert_eq!(reqs[2].cursor.as_deref(), Some("stuck"));
+}
+
+/// 防循环：成环游标（a → b → a）同样停止，不死循环也不重置已读条目。
+#[test]
+fn catalog_pagination_stops_on_cursor_cycle() {
+    let mut page_one = catalog_ok(vec![catalog_item("s-1", "song", "One")]);
+    page_one.next_cursor = Some("a".into());
+    let mut page_a = catalog_ok(vec![catalog_item("s-2", "song", "Two")]);
+    page_a.next_cursor = Some("b".into());
+    let mut page_b = catalog_ok(vec![catalog_item("s-3", "song", "Three")]);
+    page_b.next_cursor = Some("a".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("album").and_id("al-1"),
+                catalog_ok(vec![catalog_item("al-1", "album", "Album")]),
+            )
+            .with_catalog(
+                CatalogMatch::kind("song")
+                    .and_parent_id("al-1")
+                    .and_cursor("a"),
+                page_a,
+            )
+            .with_catalog(
+                CatalogMatch::kind("song")
+                    .and_parent_id("al-1")
+                    .and_cursor("b"),
+                page_b,
+            )
+            .with_catalog(CatalogMatch::kind("song").and_parent_id("al-1"), page_one),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-1")],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(body.contains("songCount=\"3\""), "{body}");
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 4, "album + None→a→b 三页，再遇已见游标 a 即停");
+    assert_eq!(reqs[1].cursor.as_deref(), None);
+    assert_eq!(reqs[2].cursor.as_deref(), Some("a"));
+    assert_eq!(reqs[3].cursor.as_deref(), Some("b"));
+}
+
+/// 空串 next_cursor 视为没有下一页，不发出携带空游标的续页请求。
+#[test]
+fn catalog_pagination_treats_empty_next_cursor_as_end() {
+    let mut page_one = catalog_ok(vec![catalog_item("s-1", "song", "One")]);
+    page_one.next_cursor = Some(String::new());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("album").and_id("al-1"),
+                catalog_ok(vec![catalog_item("al-1", "album", "Album")]),
+            )
+            .with_catalog(CatalogMatch::kind("song").and_parent_id("al-1"), page_one),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-1")],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(body.contains("songCount=\"1\""), "{body}");
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 2, "album + 一页曲目即停");
+    assert!(reqs[1].cursor.is_none());
+}
+
+/// 续页失败：首页成功、第二页返回 ok:false → 整个响应为 failed 封套，
+/// 不把首页的部分条目当完整专辑返回（也不重试已见游标）。
+#[test]
+fn catalog_pagination_propagates_second_page_failure() {
+    let mut page_one = catalog_ok(vec![catalog_item("s-1", "song", "One")]);
+    page_one.next_cursor = Some("page-2".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("album").and_id("al-1"),
+                catalog_ok(vec![catalog_item("al-1", "album", "Album")]),
+            )
+            .with_catalog(
+                CatalogMatch::kind("song")
+                    .and_parent_id("al-1")
+                    .and_cursor("page-2"),
+                catalog_err("storage", "第二页目录读取失败"),
+            )
+            .with_catalog(CatalogMatch::kind("song").and_parent_id("al-1"), page_one),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getAlbum.view",
+            &[("v", SUBSONIC_VERSION), ("id", "al-1")],
+        ))
+        .unwrap();
+    assert_xml_failed(&resp, 0);
+    assert!(body_text(&resp).contains("第二页目录读取失败"));
+    assert_eq!(
+        plugin.catalog_requests().len(),
+        3,
+        "album + 首页 + 失败的第二页，不再继续续页"
+    );
 }
 
 /// catalog 业务失败（ok:false DTO）→ failed 封套 code 0 + 原文 message；
@@ -718,6 +1007,89 @@ fn get_artist_chains_detail_then_albums() {
     assert_eq!(reqs[1].kind.as_deref(), Some("album"));
     assert_eq!(reqs[1].parent_id.as_deref(), Some("ar-9"));
     assert_eq!(reqs[1].limit, 500);
+}
+
+/// `getArtist` 跨页：第一页 500 张（页大小）带 next_cursor，第二页补齐；
+/// 游标原样透传，albumCount 按完整列表计（XML 与 f=json 都验）。
+#[test]
+fn get_artist_paginates_albums_with_next_cursor() {
+    let page_one: Vec<_> = (0..500)
+        .map(|index| {
+            catalog_item(
+                &format!("al-{index:04}"),
+                "album",
+                &format!("Album {index}"),
+            )
+        })
+        .collect();
+    let page_two = vec![
+        catalog_item("al-0500", "album", "Album 500"),
+        catalog_item("al-0501", "album", "Album 501"),
+    ];
+    let mut page_one_response = catalog_ok(page_one);
+    page_one_response.next_cursor = Some("album:ar-big:500".into());
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false)
+            .with_catalog(
+                CatalogMatch::kind("artist").and_id("ar-big"),
+                catalog_ok(vec![catalog_item("ar-big", "artist", "Prolific")]),
+            )
+            .with_catalog(
+                CatalogMatch::kind("album")
+                    .and_parent_id("ar-big")
+                    .and_cursor("album:ar-big:500"),
+                catalog_ok(page_two),
+            )
+            .with_catalog(
+                CatalogMatch::kind("album").and_parent_id("ar-big"),
+                page_one_response,
+            ),
+    );
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getArtist.view",
+            &[("v", SUBSONIC_VERSION), ("id", "ar-big")],
+        ))
+        .unwrap();
+    let body = body_text(&resp);
+    assert!(
+        body.contains("<artist id=\"ar-big\" name=\"Prolific\" albumCount=\"502\">"),
+        "{body}"
+    );
+    assert!(body.contains("<album id=\"al-0000\""), "首页专辑保留");
+    assert!(body.contains("<album id=\"al-0501\""), "续页专辑补齐");
+
+    let reqs = plugin.catalog_requests();
+    assert_eq!(reqs.len(), 3, "artist by id + 两页 albums");
+    assert_eq!(reqs[0].kind.as_deref(), Some("artist"));
+    assert_eq!(reqs[1].kind.as_deref(), Some("album"));
+    assert!(reqs[1].cursor.is_none(), "首页不带 cursor");
+    assert_eq!(reqs[1].limit, 500);
+    assert_eq!(reqs[2].kind.as_deref(), Some("album"));
+    assert_eq!(
+        reqs[2].cursor.as_deref(),
+        Some("album:ar-big:500"),
+        "next_cursor 原样透传"
+    );
+    assert_eq!(reqs[2].limit, 500);
+
+    let resp = plugin
+        .call_http(get(
+            "/rest/getArtist.view",
+            &[("v", SUBSONIC_VERSION), ("id", "ar-big"), ("f", "json")],
+        ))
+        .unwrap();
+    let envelope = body_json(&resp);
+    let artist = &envelope["subsonic-response"]["artist"];
+    assert_eq!(artist["albumCount"].as_u64(), Some(502));
+    assert_eq!(
+        artist["album"].as_array().map(Vec::len),
+        Some(502),
+        "album 数组应收齐全两页专辑"
+    );
+    assert_eq!(artist["album"][0]["id"], "al-0000");
+    assert_eq!(artist["album"][501]["id"], "al-0501");
 }
 
 /// `getAlbumList`/`getAlbumList2`：size→limit、offset→cursor，XML 封套键

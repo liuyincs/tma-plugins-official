@@ -28,6 +28,7 @@ use tma_plugin_sdk::{
 };
 use tma_plugin_sdk::{name_similarity, normalize_mbid};
 
+use crate::bio::strip_html;
 use crate::scrobble;
 
 mod authorization;
@@ -638,33 +639,6 @@ fn extract_lastfm_slug(url: &str) -> Option<String> {
         return None;
     }
     Some(slug.to_string())
-}
-
-/// 去掉简单 HTML 标签并解码常见实体。
-fn strip_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    decode_html_entities(&out)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
 }
 
 /// 去掉 “Read more on Last.fm” 及 User-contributed 等尾巴。

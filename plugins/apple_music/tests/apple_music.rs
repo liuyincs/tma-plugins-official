@@ -88,3 +88,31 @@ fn apple_music_missing_token_fails_without_outbound() {
     assert_eq!(err.code, PluginErrorCode::PermanentFailure);
     assert!(provider.http_requests().is_empty(), "缺凭据不应外呼");
 }
+
+/// manifest 契约：版本与 Cargo.toml 同源（`env!("CARGO_PKG_VERSION")`），
+/// ABI 声明的闭区间固定为 1.5–1.7，三档宿主（v0.1.41 / v0.1.53 / v0.1.56）
+/// 都落在已实测范围内且不把区间说大。
+#[test]
+fn manifest_declares_version_and_abi_range() {
+    let raw = include_str!("../manifest.json");
+    let manifest: testkit::PluginManifest =
+        serde_json::from_str(raw).expect("manifest.json must be valid JSON");
+    assert_eq!(manifest.id, "tma.official.apple_music");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.abi.min, testkit::AbiVersion::new(1, 5));
+    assert_eq!(manifest.abi.max, testkit::AbiVersion::new(1, 7));
+    for host in [
+        testkit::AbiVersion::new(1, 5),
+        testkit::AbiVersion::new(1, 6),
+        testkit::AbiVersion::new(1, 7),
+    ] {
+        assert!(
+            manifest.abi_compatible(host),
+            "宿主 ABI {host:?} 应接受该包的 1.5..=1.7 声明"
+        );
+    }
+    assert!(
+        !manifest.abi_compatible(testkit::AbiVersion::new(1, 4)),
+        "1.4 宿主不在声明区间内（1.5 才声明 library_types）"
+    );
+}
