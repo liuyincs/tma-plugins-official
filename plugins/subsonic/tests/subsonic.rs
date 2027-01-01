@@ -776,11 +776,11 @@ fn album_lists_map_size_offset_and_reject_filters() {
     );
 }
 
-/// `getCoverArt` 带 `size`：当前实现明示拒绝（error 0）且不发起媒体
-/// 调用——多数客户端取封面都会带 size，把「不支持缩放」固化为可观测
-/// 行为，协议层日后支持时同步更新断言。
+/// `getCoverArt` 带 `size`：缩放是可选提示，宿主不支持时忽略并按 `id`
+/// 返回原图——字节与 Content-Type 与不带 `size` 时完全一致，不因 `size`
+/// 让整个请求失败（主流客户端取封面都会带 size，如 `size=300`）。
 #[test]
-fn cover_art_rejects_size_before_media_call() {
+fn cover_art_ignores_size_and_returns_original_image() {
     let plugin = load(
         CapabilityStub::authenticated("u-1", "alice", false).with_media(
             MediaMatch::default(),
@@ -788,19 +788,68 @@ fn cover_art_rejects_size_before_media_call() {
         ),
     );
 
+    let plain = plugin
+        .call_http(get(
+            "/rest/getCoverArt.view",
+            &[("v", SUBSONIC_VERSION), ("id", "abc")],
+        ))
+        .unwrap();
+    let sized = plugin
+        .call_http(get(
+            "/rest/getCoverArt.view",
+            &[("v", SUBSONIC_VERSION), ("id", "abc"), ("size", "300")],
+        ))
+        .unwrap();
+    assert_eq!(sized.status, 200);
+    assert_eq!(sized.headers["content-type"], "image/jpeg");
+    assert_eq!(body_bytes(&sized), b"IMG");
+    assert_eq!(body_bytes(&sized), body_bytes(&plain));
+    assert_eq!(sized.headers["content-type"], plain.headers["content-type"]);
+
+    let reqs = plugin.media_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].media_id, "cover:abc");
+    assert_eq!(
+        reqs[1].media_id, "cover:abc",
+        "size 不影响解析出的 media_id"
+    );
+    assert_eq!(reqs[1].codec, None);
+    assert_eq!(reqs[1].bitrate_kbps, None);
+    assert_eq!(reqs[1].range, None);
+    assert_eq!(plugin.identity_requests().len(), 2);
+}
+
+/// `getCoverArt` 保留的边界：缺 `id` → error 10 且不发起媒体调用；
+/// 未认证 → error 50 且不发起媒体调用（`size` 是否携带不改变这一点）。
+#[test]
+fn cover_art_keeps_missing_id_and_auth_checks() {
+    let plugin = load(
+        CapabilityStub::authenticated("u-1", "alice", false).with_media(
+            MediaMatch::default(),
+            media_ok(200, "image/jpeg", Some(base64_encode(b"IMG"))),
+        ),
+    );
+    let resp = plugin
+        .call_http(get(
+            "/rest/getCoverArt.view",
+            &[("v", SUBSONIC_VERSION), ("size", "300")],
+        ))
+        .unwrap();
+    assert_xml_failed(&resp, 10);
+    assert!(body_text(&resp).contains("id"));
+    assert!(plugin.media_requests().is_empty(), "缺 id 不发起媒体调用");
+
+    let plugin = load(
+        CapabilityStub::new().with_identity(identity_err("unauthenticated", "匿名调用无身份")),
+    );
     let resp = plugin
         .call_http(get(
             "/rest/getCoverArt.view",
             &[("v", SUBSONIC_VERSION), ("id", "abc"), ("size", "300")],
         ))
         .unwrap();
-    assert_xml_failed(&resp, 0);
-    assert!(body_text(&resp).contains("size"));
-    assert_eq!(plugin.identity_requests().len(), 1);
-    assert!(
-        plugin.media_requests().is_empty(),
-        "size 拒绝发生在媒体调用之前"
-    );
+    assert_xml_failed(&resp, 50);
+    assert!(plugin.media_requests().is_empty(), "未认证不碰媒体");
 }
 
 /// 构造「包内清单缺 `media.stream` 权限」的 `VerifiedPlugin`（构建出的
