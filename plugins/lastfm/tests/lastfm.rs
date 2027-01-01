@@ -444,3 +444,35 @@ fn lastfm_authorize_invalid_credentials_reports_rejected() {
         resp.message
     );
 }
+/// bio summary 里实体编码的标签不能还原成 HTML：单层编码剥成空简介，
+/// 双重编码剥掉标签后只留文本，普通实体的输出保持原样（INT-16）。
+#[test]
+fn lastfm_bio_strips_entity_encoded_and_double_encoded_tags() {
+    for (summary, expected) in [
+        ("&lt;img src=x onerror=alert(1)&gt;", None),
+        ("&amp;lt;b&amp;gt;x&amp;lt;/b&amp;gt;", Some("x")),
+        ("A &lt;b&gt;bold&lt;/b&gt; &amp; B", Some("A bold & B")),
+    ] {
+        let body = serde_json::json!({
+            "artist": {
+                "name": "The Beatles",
+                "mbid": BEATLES_MBID,
+                "bio": { "summary": summary, "content": "" }
+            }
+        });
+        let proxy = StubProxy::new(vec![RouteBuilder::json("ws.audioscrobbler.com", body)]);
+        let provider = load(r#"{"api_key":"k"}"#, proxy);
+
+        let r = provider
+            .call_scrape(artist_query(Some(BEATLES_MBID), Some("The Beatles")))
+            .unwrap();
+        match expected {
+            Some(text) => {
+                let bio = r.bio.expect("应产出 bio");
+                assert_eq!(bio.text, text, "summary: {summary}");
+                assert_eq!(bio.source, "lastfm");
+            }
+            None => assert!(r.bio.is_none(), "summary: {summary} 应剥成空简介"),
+        }
+    }
+}
