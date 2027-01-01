@@ -16,6 +16,12 @@
 //! 共 4 个方法，api_key 走 query 参数，bio 空时回退英文重取。清单 slug 与落库
 //! provider/source 字面量统一为 `lastfm`。
 
+/// 简介文本清洗（去标签 + 实体解码，双 target 编译；宿主跑单测）。
+/// 宿主非测试 target 下唯一消费方（wasm 侧 plugin 模块）不编译，
+/// allow(dead_code) 保持零警告。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod bio;
+
 /// 上报纯逻辑（双 target 编译；宿主跑单测，wasm 侧经 `crate::plugin` 引用）。
 /// 宿主非测试 target 下唯一消费方（wasm 侧 plugin 模块）不编译，
 /// allow(dead_code) 保持零警告（模块本体仍参与宿主编译，纯度违约在此暴露）。
