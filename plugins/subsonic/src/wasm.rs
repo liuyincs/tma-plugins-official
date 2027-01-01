@@ -308,9 +308,8 @@ fn stream(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginError>
 
 fn cover_art(request: PluginHttpRequest) -> Result<PluginHttpResponse, PluginError> {
     let id = required_param(&request, "id")?;
-    if param(&request, "size").is_some() {
-        return Err(protocol_error(0, "暂不支持按 size 缩放封面"));
-    }
+    // `size` 是标准 Subsonic 客户端取封面时几乎必带的可选缩放提示；
+    // 宿主暂无缩放，忽略它按 id 返回原图，而不是让整个请求失败。
     let media_id =
         if id.starts_with("cover:") || id.starts_with("track:") || id.starts_with("artist:") {
             id
