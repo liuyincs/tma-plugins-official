@@ -1,7 +1,7 @@
 {
   "id": "tma.official.lastfm",
   "name": "Last.fm",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "abi": {
     "min": {
       "major": 1,
@@ -9,7 +9,7 @@
     },
     "max": {
       "major": 1,
-      "minor": 5
+      "minor": 7
     }
   },
   "extension_points": [

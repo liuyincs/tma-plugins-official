@@ -91,7 +91,8 @@ mod query;
 // `use testkit::{...}`，不直依 `tma_plugin_sdk`。全仓插件与 testkit 同在
 // SDK 0.3 版本线（INT-5 收拢），断言口径即以 testkit 侧版本为准。
 pub use tma_plugin_sdk::{
-    CAPABILITY_DTO_VERSION, CapabilityError, CatalogItem, CatalogReadRequest, CatalogReadResponse,
+    AbiRange, AbiVersion, CAPABILITY_DTO_VERSION, CapabilityError, CatalogItem, CatalogReadRequest,
+    CatalogReadResponse,
     EntityQuery, FetchedId, HttpHostRequest, HttpHostResponse, IdentityReadRequest,
     IdentityReadResponse, LibraryType, MediaByteRange, MediaClientCapabilities, MediaStreamRequest,
     MediaStreamResponse, NowPlayingEventPayload, PluginActionRequest, PluginActionResponse,

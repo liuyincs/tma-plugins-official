@@ -1,7 +1,7 @@
 {
   "id": "tma.official.listenbrainz",
   "name": "ListenBrainz",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "abi": {
     "min": {
       "major": 1,
@@ -9,7 +9,7 @@
     },
     "max": {
       "major": 1,
-      "minor": 5
+      "minor": 7
     }
   },
   "extension_points": [
