@@ -87,22 +87,24 @@ fn build_query(params: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-/// 发送 Last.fm 请求并校验 body 级 error（对应原生 lastfm_get：send_json + parse_api_error）。
+/// 发送 Last.fm 请求并校验 body 级 error（对应原生 lastfm_get：send_json +
+/// parse_api_error）。HTTP 200 响应体内的 error 码与上报侧共用
+/// [`scrobble::body_error`] 码表：29 限流、11/16 临时故障可重试，凭据/参数类
+/// （4/6/9/10/26）为不可重试的 `InvalidArgument`，其余仍为 `PermanentFailure`。
 fn lastfm_get(params: &[(&str, &str)]) -> Result<Value, PluginError> {
     let url = format!("{LASTFM_API}?{}", build_query(params));
     let mut headers = BTreeMap::new();
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
     let body = GuestHttp::get_json(&transport, &url, headers)?;
-    match parse_api_error(&body) {
-        Some(err) => Err(PluginError::new(PluginErrorCode::PermanentFailure, err)),
+    match scrobble::body_error(&body) {
+        Some(err) => Err(err),
         None => Ok(body),
     }
 }
 
 /// POST 已签名 form body（scrobble / authorize 共用）：非 2xx 走共享状态码
 /// 分类（429→限流、5xx→network 可重试、其余 4xx→permanent），2xx 再看 body 级
-/// error（码表映射在 [`scrobble::body_error`]，与刮削侧任何 error 即 permanent
-/// 的粗口径不同——上报错误需要区分可否重试）。
+/// error（码表映射在 [`scrobble::body_error`]，刮削与上报共用同一码表）。
 fn lastfm_post_signed(body: &str) -> Result<Value, PluginError> {
     let mut headers = BTreeMap::new();
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
@@ -410,16 +412,6 @@ fn fetch_album(
 // ---------------------------------------------------------------------------
 // 响应解析（与原生逐字对应）
 // ---------------------------------------------------------------------------
-
-/// Last.fm 200 响应体内的 `error` / `message`（语义等同 4xx，不重试）。
-fn parse_api_error(body: &Value) -> Option<String> {
-    let code = body.get("error")?;
-    let msg = body
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Last.fm API error");
-    Some(format!("Last.fm error {}: {}", code, msg))
-}
 
 /// 从 `artist.getInfo` 响应解析简介（去 HTML + 去 Last.fm 尾巴）。
 fn parse_artist_bio(body: &Value) -> Option<Bio> {

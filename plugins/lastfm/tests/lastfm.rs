@@ -87,25 +87,80 @@ fn lastfm_bio_falls_back_to_en_and_emits_image_ids_and_url() {
     assert!(urls[0].contains("lang=zh") && urls[1].contains("lang=en"));
 }
 
-/// Last.fm 200 响应体内的 error → PermanentFailure（不重试）。
+/// Last.fm 200 响应体内的凭据/参数类 error（4/6 等）→ 不可重试的
+/// InvalidArgument，透传 error 码与 message。
 #[test]
-fn lastfm_body_error_maps_to_permanent_failure() {
-    let proxy = StubProxy::new(vec![RouteBuilder::json(
-        "ws.audioscrobbler.com",
-        serde_json::json!({ "error": 6, "message": "The artist you supplied could not be found" }),
-    )]);
-    let provider = load(r#"{"api_key":"k"}"#, proxy);
+fn lastfm_body_error_credential_and_param_errors_are_not_retryable() {
+    for (code, message) in [
+        (4, "Invalid authentication credentials"),
+        (6, "The artist you supplied could not be found"),
+    ] {
+        let proxy = StubProxy::new(vec![RouteBuilder::json(
+            "ws.audioscrobbler.com",
+            serde_json::json!({ "error": code, "message": message }),
+        )]);
+        let provider = load(r#"{"api_key":"k"}"#, proxy);
 
-    let err = provider
-        .call_scrape(artist_query(Some(BEATLES_MBID), None))
-        .unwrap_err();
-    assert_eq!(err.code, PluginErrorCode::PermanentFailure);
-    assert!(!err.retryable);
-    assert!(
-        err.message.contains("Last.fm error 6"),
-        "应透传 body error/message: {}",
-        err.message
-    );
+        let err = provider
+            .call_scrape(artist_query(Some(BEATLES_MBID), None))
+            .unwrap_err();
+        assert_eq!(err.code, PluginErrorCode::InvalidArgument, "error {code}");
+        assert!(!err.retryable, "error {code} 不应重试");
+        assert!(
+            err.message
+                .contains(&format!("Last.fm error {code}: {message}")),
+            "应透传 body error/message: {}",
+            err.message
+        );
+    }
+}
+
+/// 其余业务类 error（如 2/5/7/8 等）仍为不可重试的 PermanentFailure。
+#[test]
+fn lastfm_body_error_other_business_errors_stay_permanent() {
+    for code in [2, 3, 5, 7, 8, 13] {
+        let proxy = StubProxy::new(vec![RouteBuilder::json(
+            "ws.audioscrobbler.com",
+            serde_json::json!({ "error": code, "message": "boom" }),
+        )]);
+        let provider = load(r#"{"api_key":"k"}"#, proxy);
+
+        let err = provider
+            .call_scrape(artist_query(Some(BEATLES_MBID), None))
+            .unwrap_err();
+        assert_eq!(err.code, PluginErrorCode::PermanentFailure, "error {code}");
+        assert!(!err.retryable, "error {code} 不应重试");
+        assert!(err.message.contains(&format!("Last.fm error {code}")));
+    }
+}
+
+/// 刮削收到限流（29）与临时故障（11/16）→ 可重试错误：29 为 RateLimited，
+/// 11/16 为可重试 Network（与上报侧 `scrobble::body_error` 同一码表）。
+#[test]
+fn lastfm_body_error_rate_limit_and_transient_errors_are_retryable() {
+    for (code, expected) in [
+        (29, PluginErrorCode::RateLimited),
+        (11, PluginErrorCode::Network),
+        (16, PluginErrorCode::Network),
+    ] {
+        let proxy = StubProxy::new(vec![RouteBuilder::json(
+            "ws.audioscrobbler.com",
+            serde_json::json!({ "error": code, "message": "try later" }),
+        )]);
+        let provider = load(r#"{"api_key":"k"}"#, proxy);
+
+        let err = provider
+            .call_scrape(artist_query(Some(BEATLES_MBID), None))
+            .unwrap_err();
+        assert_eq!(err.code, expected, "error {code}");
+        assert!(err.retryable, "error {code} 应可重试");
+        assert!(
+            err.message
+                .contains(&format!("Last.fm error {code}: try later")),
+            "应透传 body error/message: {}",
+            err.message
+        );
+    }
 }
 
 /// 未配置 api_key：PermanentFailure 且零外呼（原生 new() 返回 None 的等价语义）。

@@ -153,6 +153,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 // ---------------------------------------------------------------------------
 
 /// Last.fm body 级 error（HTTP 200 + `{"error":N,"message":M}`）→ PluginError。
+/// 刮削（`lastfm_get`）、上报（`lastfm_post_signed` 之后）与授权共用此码表。
 ///
 /// 码表（官方 error code 语义 → 宿主重试语义）：
 /// - 4（认证失败）/ 6（参数非法）/ 9（会话失效）/ 10、26（key 无效或被封）：
