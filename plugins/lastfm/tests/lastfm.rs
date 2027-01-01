@@ -1,4 +1,4 @@
-//! lastfm 官方插件验收测试（bio 语言回退 / body error / 缺凭据零外呼）。
+//! lastfm 官方插件验收测试（bio 语言回退 / body error / 上报 ignored / 缺凭据零外呼）。
 //!
 //! 断言逐条移植自 TMA 主仓 `crates/scrape/src/builtin_tests/lastfm.rs`；
 //! 事件（scrobble / now_playing）与网页授权（authorize start/complete）经
@@ -475,4 +475,161 @@ fn lastfm_bio_strips_entity_encoded_and_double_encoded_tags() {
             None => assert!(r.bio.is_none(), "summary: {summary} 应剥成空简介"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 上报事件（tma_event）：ignored 响应不再当成功
+// ---------------------------------------------------------------------------
+
+/// 上报配置：api_key + shared_secret + 用户授权落盘的 session_key。
+const REPORT_CONFIG: &str = r#"{"api_key":"k","shared_secret":"s","session_key":"sk"}"#;
+
+/// ignored=1 且无顶层 error：事件不返回 accepted；时间戳过旧（code 3）
+/// 不可重试，原因文案透传。
+#[test]
+fn lastfm_ignored_scrobble_is_rejected() {
+    let proxy = StubProxy::new(vec![RouteBuilder::json(
+        "ws.audioscrobbler.com",
+        serde_json::json!({
+            "scrobbles": {
+                "@attr": { "accepted": "0", "ignored": "1" },
+                "scrobble": {
+                    "artist": { "#text": "主艺人", "corrected": "0" },
+                    "track": { "#text": "曲名", "corrected": "0" },
+                    "timestamp": "1735689600",
+                    "ignoredMessage": { "code": "3", "#text": "Timestamp was too old" }
+                }
+            }
+        }),
+    )]);
+    let plugin = load(REPORT_CONFIG, proxy);
+
+    let resp = plugin.call_event(scrobble(track())).unwrap();
+    assert!(!resp.ok, "ignored=1 不得当成功: {resp:?}");
+    let err = resp.error.expect("拒绝应带 error");
+    assert_eq!(err.code, PluginErrorCode::PermanentFailure);
+    assert!(!err.retryable, "时间戳过旧重试无意义");
+    assert_eq!(
+        err.message,
+        "Last.fm ignored scrobble (code 3): Timestamp was too old"
+    );
+
+    let requests = plugin.http_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].url, "https://ws.audioscrobbler.com/2.0/");
+    let body = String::from_utf8_lossy(requests[0].body.as_deref().expect("POST 必带 form body"));
+    assert!(body.contains("method=track.scrobble"), "{body}");
+}
+
+/// 按忽略原因区分可重试：当日额度用尽（5）→ RateLimited，时间戳过新（4）
+/// → 可重试 Network；两者都不返回 accepted。
+#[test]
+fn lastfm_ignored_scrobble_retryability_follows_reason() {
+    for (code, text, expected) in [
+        (
+            "5",
+            "Daily scrobble limit exceeded",
+            PluginErrorCode::RateLimited,
+        ),
+        ("4", "Timestamp was too new", PluginErrorCode::Network),
+    ] {
+        let proxy = StubProxy::new(vec![RouteBuilder::json(
+            "ws.audioscrobbler.com",
+            serde_json::json!({
+                "scrobbles": {
+                    "@attr": { "accepted": "0", "ignored": "1" },
+                    "scrobble": { "ignoredMessage": { "code": code, "#text": text } }
+                }
+            }),
+        )]);
+        let plugin = load(REPORT_CONFIG, proxy);
+
+        let resp = plugin.call_event(scrobble(track())).unwrap();
+        assert!(!resp.ok, "ignored=1 不得当成功: {resp:?}");
+        let err = resp.error.expect("拒绝应带 error");
+        assert_eq!(err.code, expected, "code {code}");
+        assert!(err.retryable, "code {code} 应可重试");
+        assert!(err.message.contains(text), "应带原因原文: {}", err.message);
+    }
+}
+
+/// now playing 被忽略（`nowplaying.ignoredMessage.code != 0`）同样拒绝，
+/// 不能当 accepted。
+#[test]
+fn lastfm_ignored_now_playing_is_rejected() {
+    let proxy = StubProxy::new(vec![RouteBuilder::json(
+        "ws.audioscrobbler.com",
+        serde_json::json!({
+            "nowplaying": {
+                "artist": { "#text": "主艺人", "corrected": "0" },
+                "track": { "#text": "曲名", "corrected": "0" },
+                "ignoredMessage": { "code": "1", "#text": "Artist was ignored" }
+            }
+        }),
+    )]);
+    let plugin = load(REPORT_CONFIG, proxy);
+
+    let resp = plugin.call_event(now_playing(track())).unwrap();
+    assert!(!resp.ok, "now playing 被忽略不得当成功: {resp:?}");
+    let err = resp.error.expect("拒绝应带 error");
+    assert_eq!(err.code, PluginErrorCode::PermanentFailure);
+    assert!(!err.retryable);
+    assert_eq!(
+        err.message,
+        "Last.fm ignored now playing (code 1): Artist was ignored"
+    );
+
+    let requests = plugin.http_requests();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(requests[0].body.as_deref().expect("POST 必带 form body"));
+    assert!(body.contains("method=track.updateNowPlaying"), "{body}");
+}
+
+/// 正常响应（ignored=0、code=0）仍 accepted，成功路径不受影响。
+#[test]
+fn lastfm_accepted_scrobble_still_accepted() {
+    let proxy = StubProxy::new(vec![RouteBuilder::json(
+        "ws.audioscrobbler.com",
+        serde_json::json!({
+            "scrobbles": {
+                "@attr": { "accepted": "1", "ignored": "0" },
+                "scrobble": {
+                    "artist": { "#text": "主艺人", "corrected": "0" },
+                    "track": { "#text": "曲名", "corrected": "0" },
+                    "ignoredMessage": { "code": "0", "#text": "" }
+                }
+            }
+        }),
+    )]);
+    let plugin = load(REPORT_CONFIG, proxy);
+
+    let resp = plugin.call_event(scrobble(track())).unwrap();
+    assert!(resp.ok, "正常响应应 accepted: {resp:?}");
+    assert!(resp.error.is_none());
+}
+
+/// 顶层 error 优先于 ignored：保留 INT-13 的 body error 码表结果
+/// （29 → RateLimited 可重试），不被 ignored 原因码覆盖。
+#[test]
+fn lastfm_top_level_error_wins_over_ignored() {
+    let proxy = StubProxy::new(vec![RouteBuilder::json(
+        "ws.audioscrobbler.com",
+        serde_json::json!({
+            "error": 29,
+            "message": "Rate limit exceeded",
+            "scrobbles": {
+                "@attr": { "accepted": "0", "ignored": "1" },
+                "scrobble": { "ignoredMessage": { "code": "3", "#text": "Timestamp was too old" } }
+            }
+        }),
+    )]);
+    let plugin = load(REPORT_CONFIG, proxy);
+
+    let resp = plugin.call_event(scrobble(track())).unwrap();
+    assert!(!resp.ok);
+    let err = resp.error.expect("拒绝应带 error");
+    assert_eq!(err.code, PluginErrorCode::RateLimited, "顶层 error 29 优先");
+    assert!(err.retryable);
+    assert_eq!(err.message, "Last.fm error 29: Rate limit exceeded");
 }
