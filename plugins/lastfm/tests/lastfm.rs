@@ -163,6 +163,30 @@ fn lastfm_body_error_rate_limit_and_transient_errors_are_retryable() {
     }
 }
 
+/// 畸形响应（`error` 键存在但非整数，如字符串 / null）：仍是不可重试的
+/// PermanentFailure，不能当作成功响应吞掉。
+#[test]
+fn lastfm_non_integer_body_error_is_still_a_failure() {
+    for raw in [serde_json::json!("10"), serde_json::json!(null)] {
+        let proxy = StubProxy::new(vec![RouteBuilder::json(
+            "ws.audioscrobbler.com",
+            serde_json::json!({ "error": raw, "message": "Invalid API key" }),
+        )]);
+        let provider = load(r#"{"api_key":"k"}"#, proxy);
+
+        let err = provider
+            .call_scrape(artist_query(Some(BEATLES_MBID), None))
+            .unwrap_err();
+        assert_eq!(err.code, PluginErrorCode::PermanentFailure, "error {raw}");
+        assert!(!err.retryable, "error {raw}");
+        assert!(
+            err.message.starts_with("Last.fm error ") && err.message.ends_with(": Invalid API key"),
+            "应保留错误文案: {}",
+            err.message
+        );
+    }
+}
+
 /// 未配置 api_key：PermanentFailure 且零外呼（原生 new() 返回 None 的等价语义）。
 #[test]
 fn lastfm_missing_api_key_fails_without_outbound() {
